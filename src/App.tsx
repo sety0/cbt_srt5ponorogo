@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AdminLayout } from './components/admin/AdminLayout';
 import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
 import { AdminExamsPage } from './pages/admin/AdminExamsPage';
+import { AdminGoogleDrivePage } from './pages/admin/AdminGoogleDrivePage';
 import { AdminLoginPage } from './pages/admin/AdminLoginPage';
 import { AdminMonitoringPage } from './pages/admin/AdminMonitoringPage';
 import { AdminParticipantsPage } from './pages/admin/AdminParticipantsPage';
@@ -41,6 +42,7 @@ export default function App() {
           <Route path="monitoring" element={<AdminMonitoringPage />} />
           <Route path="nilai" element={<AdminResultsPage />} />
           <Route path="supabase" element={<AdminSupabasePage />} />
+          <Route path="drive" element={<AdminGoogleDrivePage />} />
         </Route>
 
         <Route path="*" element={<Navigate to="/login" replace />} />

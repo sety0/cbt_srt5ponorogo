@@ -1,11 +1,22 @@
-import { Download, Eye, FileSpreadsheet, FileText, X } from 'lucide-react';
+import { CloudUpload, Download, Eye, FileSpreadsheet, FileText, Loader2, X } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { GoogleSignInButton } from '../../components/admin/GoogleSignInButton';
 import { apiFetch } from '../../lib/api';
+import {
+  CBT_DRIVE_BACKUP_FOLDER,
+  uploadResultsAndAnswersToDrive,
+} from '../../lib/drive-recap-sync';
 import {
   exportAnswerRecapToExcel,
   exportResultsToExcel,
   exportResultsToPdf,
 } from '../../lib/export-utils';
+import {
+  DriveAuthExpiredError,
+  getGoogleDriveAccessToken,
+  googleDriveSignIn,
+  initGoogleDriveAuth,
+} from '../../lib/google-drive';
 import type {
   AdminResultRow,
   AnswerRecapQuestion,
@@ -23,7 +34,13 @@ export const AdminResultsPage: React.FC = () => {
   const [selectedClass, setSelectedClass] = useState<string>('ALL');
   const [loading, setLoading] = useState(true);
   const [exportingAnswers, setExportingAnswers] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: 'warning' | 'success'; text: string } | null>(null);
+
+  const [driveToken, setDriveToken] = useState<string | null>(() => getGoogleDriveAccessToken());
+  const [driveModalOpen, setDriveModalOpen] = useState(false);
+  const [driveUploading, setDriveUploading] = useState(false);
+  const [driveSigningIn, setDriveSigningIn] = useState(false);
+  const [driveModalError, setDriveModalError] = useState<string | null>(null);
 
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailModal, setDetailModal] = useState<{
@@ -59,6 +76,18 @@ export const AdminResultsPage: React.FC = () => {
     void loadResults('ALL', 'ALL');
   }, [loadResults]);
 
+  useEffect(() => {
+    const unsub = initGoogleDriveAuth(
+      (_user, token) => {
+        setDriveToken(token);
+      },
+      () => {
+        setDriveToken(null);
+      }
+    );
+    return () => unsub();
+  }, []);
+
   const classOptions = useMemo(() => {
     const s = new Set(results.map((r) => r.class_name));
     return ['ALL', ...Array.from(s).sort()];
@@ -93,9 +122,10 @@ export const AdminResultsPage: React.FC = () => {
       if (uniqueExamIds.length === 1) {
         targetExamId = uniqueExamIds[0];
       } else {
-        setNotice(
-          'Pilih salah satu Paket Ujian pada dropdown "Filter Paket Ujian" terlebih dahulu untuk mengunduh matriks jawaban per soal.'
-        );
+        setNotice({
+          type: 'warning',
+          text: 'Pilih salah satu Paket Ujian pada dropdown "Filter Paket Ujian" terlebih dahulu untuk mengunduh matriks jawaban per soal.',
+        });
         return;
       }
     }
@@ -111,7 +141,10 @@ export const AdminResultsPage: React.FC = () => {
         { admin: true }
       );
       if (recap.rows.length === 0) {
-        setNotice('Belum ada data jawaban peserta untuk filter ujian dan kelas ini.');
+        setNotice({
+          type: 'warning',
+          text: 'Belum ada data jawaban peserta untuk filter ujian dan kelas ini.',
+        });
         return;
       }
       exportAnswerRecapToExcel(
@@ -119,7 +152,10 @@ export const AdminResultsPage: React.FC = () => {
         selectedClass === 'ALL' ? 'Semua_Kelas' : selectedClass
       );
     } catch (err: any) {
-      setNotice(err?.message || 'Gagal menyiapkan ekspor rekapan jawaban per soal.');
+      setNotice({
+        type: 'warning',
+        text: err?.message || 'Gagal menyiapkan ekspor rekapan jawaban per soal.',
+      });
     } finally {
       setExportingAnswers(false);
     }
@@ -136,7 +172,10 @@ export const AdminResultsPage: React.FC = () => {
       );
       const studentRow = recap.rows.find((item) => item.result_id === row.result_id);
       if (!studentRow) {
-        setNotice('Rincian jawaban peserta tidak ditemukan.');
+        setNotice({
+          type: 'warning',
+          text: 'Rincian jawaban peserta tidak ditemukan.',
+        });
         return;
       }
       setDetailModal({
@@ -145,9 +184,65 @@ export const AdminResultsPage: React.FC = () => {
         student: studentRow,
       });
     } catch (err: any) {
-      setNotice(err?.message || 'Gagal memuat rincian jawaban peserta.');
+      setNotice({
+        type: 'warning',
+        text: err?.message || 'Gagal memuat rincian jawaban peserta.',
+      });
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const handleOpenDriveModal = () => {
+    setDriveModalError(null);
+    setDriveToken(getGoogleDriveAccessToken());
+    setDriveModalOpen(true);
+  };
+
+  const handleDriveSignIn = async () => {
+    setDriveModalError(null);
+    setDriveSigningIn(true);
+    try {
+      const { accessToken } = await googleDriveSignIn();
+      setDriveToken(accessToken);
+    } catch (err: any) {
+      setDriveModalError(err?.message || 'Gagal login ke akun Google Drive.');
+    } finally {
+      setDriveSigningIn(false);
+    }
+  };
+
+  const handleConfirmUploadToDrive = async () => {
+    if (!driveToken) {
+      setDriveModalError('Silakan hubungkan akun Google Drive terlebih dahulu.');
+      return;
+    }
+    setDriveModalError(null);
+    setDriveUploading(true);
+    try {
+      const scopeLabel =
+        selectedClass === 'ALL'
+          ? activeExamLabel
+          : `${activeExamLabel}_${selectedClass}`;
+      const res = await uploadResultsAndAnswersToDrive({
+        accessToken: driveToken,
+        examId: selectedExamId,
+        className: selectedClass,
+        examLabel: scopeLabel,
+        mode: 'manual',
+      });
+      setDriveModalOpen(false);
+      setNotice({
+        type: 'success',
+        text: `Rekap Nilai & Jawaban (${res.resultCount} peserta, ${res.examCount} paket ujian) berhasil diunggah ke Google Drive (${CBT_DRIVE_BACKUP_FOLDER}/${res.file.name}).`,
+      });
+    } catch (err: any) {
+      if (err instanceof DriveAuthExpiredError) {
+        setDriveToken(null);
+      }
+      setDriveModalError(err?.message || 'Gagal mengunggah rekap nilai dan jawaban ke Google Drive.');
+    } finally {
+      setDriveUploading(false);
     }
   };
 
@@ -191,6 +286,15 @@ export const AdminResultsPage: React.FC = () => {
           <button
             type="button"
             disabled={results.length === 0}
+            onClick={handleOpenDriveModal}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 px-4 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-40 whitespace-nowrap"
+          >
+            <CloudUpload className="h-4 w-4" />
+            Kirim ke Google Drive
+          </button>
+          <button
+            type="button"
+            disabled={results.length === 0}
             onClick={() => exportResultsToPdf(results, institution, activeExamLabel)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-40 whitespace-nowrap"
           >
@@ -201,12 +305,22 @@ export const AdminResultsPage: React.FC = () => {
       </div>
 
       {notice && (
-        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
-          <span>{notice}</span>
+        <div
+          className={
+            notice.type === 'success'
+              ? 'rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-xs font-medium text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-3'
+              : 'rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3'
+          }
+        >
+          <span>{notice.text}</span>
           <button
             type="button"
             onClick={() => setNotice(null)}
-            className="rounded p-1 hover:bg-amber-200/50 dark:hover:bg-amber-900/50"
+            className={
+              notice.type === 'success'
+                ? 'rounded p-1 hover:bg-emerald-200/50 dark:hover:bg-emerald-900/50'
+                : 'rounded p-1 hover:bg-amber-200/50 dark:hover:bg-amber-900/50'
+            }
             aria-label="Tutup pemberitahuan"
           >
             <X className="h-3.5 w-3.5" />
@@ -485,6 +599,117 @@ export const AdminResultsPage: React.FC = () => {
               >
                 Tutup
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Google Drive Upload Confirmation Modal */}
+      {driveModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Konfirmasi Unggah ke Google Drive
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  File Excel gabungan (Rekap Nilai + Jawaban Per Soal + Skor Butir + Analisis Butir)
+                  akan disimpan ke akun Google Drive Anda.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={driveUploading || driveSigningIn}
+                onClick={() => setDriveModalOpen(false)}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                aria-label="Tutup dialog Google Drive"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-3.5 space-y-1.5">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Folder Tujuan</span>
+                  <span className="font-semibold text-slate-900 dark:text-white text-right">
+                    {CBT_DRIVE_BACKUP_FOLDER}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Filter Paket Ujian</span>
+                  <span className="font-semibold text-slate-900 dark:text-white text-right">
+                    {activeExamLabel}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Filter Kelas</span>
+                  <span className="font-semibold text-slate-900 dark:text-white text-right">
+                    {selectedClass === 'ALL' ? 'Semua Kelas' : selectedClass}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Jumlah Data</span>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                    {results.length} peserta
+                  </span>
+                </div>
+              </div>
+
+              {driveModalError && (
+                <div className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                  {driveModalError}
+                </div>
+              )}
+
+              {!driveToken ? (
+                <div className="space-y-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 p-3.5">
+                  <p className="text-[11px] text-amber-900 dark:text-amber-200">
+                    Akun Google Drive belum terhubung pada sesi browser ini. Silakan login Google
+                    terlebih dahulu untuk melanjutkan unggahan.
+                  </p>
+                  <GoogleSignInButton
+                    onClick={() => void handleDriveSignIn()}
+                    loading={driveSigningIn}
+                    label="Hubungkan Google Drive"
+                  />
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Klik <strong>Konfirmasi &amp; Kirim ke Drive</strong> untuk membuat file `.xlsx` baru
+                  berisi ringkasan nilai sekaligus rincian jawaban per anak per soal.
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800 px-5 py-3.5">
+              <button
+                type="button"
+                disabled={driveUploading || driveSigningIn}
+                onClick={() => setDriveModalOpen(false)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+              >
+                Batal
+              </button>
+              {driveToken && (
+                <button
+                  type="button"
+                  disabled={driveUploading || results.length === 0}
+                  onClick={() => void handleConfirmUploadToDrive()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {driveUploading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="h-3.5 w-3.5" />
+                  )}
+                  {driveUploading ? 'Mengunggah...' : 'Konfirmasi & Kirim ke Drive'}
+                </button>
+              )}
             </div>
           </div>
         </div>

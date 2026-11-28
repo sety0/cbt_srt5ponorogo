@@ -77,7 +77,7 @@ function fitTextSingleLine(doc: jsPDF, text: string, maxWidthMm: number): string
   return `${trimmed}…`;
 }
 
-export function exportResultsToExcel(results: AdminResultRow[], filename = 'Rekap_Nilai_CBT.xlsx') {
+export function buildResultsWorkbook(results: AdminResultRow[]): XLSX.WorkBook {
   const sheetRows = results.map((row, index) => ({
     No: index + 1,
     'Nomor Peserta': row.exam_number,
@@ -120,6 +120,11 @@ export function exportResultsToExcel(results: AdminResultRow[], filename = 'Reka
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Rekap Nilai');
+  return workbook;
+}
+
+export function exportResultsToExcel(results: AdminResultRow[], filename = 'Rekap_Nilai_CBT.xlsx') {
+  const workbook = buildResultsWorkbook(results);
   XLSX.writeFile(workbook, filename);
 }
 
@@ -422,11 +427,14 @@ export function exportStudentProofPdf(data: StudentResultResponse) {
   doc.save(`Bukti_Ujian_${data.participant.exam_number}.pdf`);
 }
 
-export function exportAnswerRecapToExcel(recap: AnswerRecapResponse, classLabel = 'Semua_Kelas') {
+function buildAnswerRecapSheets(recap: AnswerRecapResponse): {
+  wsMatrix: XLSX.WorkSheet;
+  wsScore: XLSX.WorkSheet;
+  wsItem: XLSX.WorkSheet;
+} {
   const { exam, questions, rows } = recap;
   const qHeaders = questions.map((q) => `S${q.question_number}`);
 
-  // Sheet 1: Matriks Pilihan Jawaban + Status (misal: "A (B)", "C (S)", "- (K)")
   const matrixAoa: Array<Array<string | number>> = [
     [`REKAPITULASI JAWABAN PER SOAL — ${exam.subject_name} (${exam.title})`],
     ['', '', '', 'Kunci Jawaban', ...questions.map((q) => q.correct_answer), '', '', '', '', ''],
@@ -464,7 +472,6 @@ export function exportAnswerRecapToExcel(recap: AnswerRecapResponse, classLabel 
     { wch: 14 },
   ];
 
-  // Sheet 2: Matriks Skor Biner (1 = Benar, 0 = Salah/Kosong)
   const scoreAoa: Array<Array<string | number>> = [
     [`SKOR BUTIR SOAL (1 = BENAR, 0 = SALAH/KOSONG) — ${exam.subject_name} (${exam.title})`],
     ['', '', '', 'Kunci Jawaban', ...questions.map((q) => q.correct_answer), '', ''],
@@ -492,7 +499,6 @@ export function exportAnswerRecapToExcel(recap: AnswerRecapResponse, classLabel 
     { wch: 12 },
   ];
 
-  // Sheet 3: Ringkasan Analisis Butir Soal
   const itemAnalysisRows = questions.map((q) => {
     const cleanText = q.question_text.replace(/\s+/g, ' ').trim();
     const snippet = cleanText.length > 100 ? `${cleanText.slice(0, 100)}…` : cleanText;
@@ -524,12 +530,79 @@ export function exportAnswerRecapToExcel(recap: AnswerRecapResponse, classLabel 
     { wch: 18 },
   ];
 
+  return { wsMatrix, wsScore, wsItem };
+}
+
+function makeUniqueSheetName(raw: string, usedNames: Set<string>): string {
+  const cleaned = raw.replace(/[\\/*?:[\]]/g, '_').trim() || 'Sheet';
+  let candidate = cleaned.slice(0, 31);
+  let counter = 2;
+  while (usedNames.has(candidate)) {
+    const suffix = `_${counter}`;
+    candidate = `${cleaned.slice(0, 31 - suffix.length)}${suffix}`;
+    counter += 1;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+export function buildCombinedResultsAndRecapWorkbook(
+  results: AdminResultRow[],
+  recaps: AnswerRecapResponse[]
+): XLSX.WorkBook {
+  const workbook = buildResultsWorkbook(results);
+  const usedNames = new Set<string>(workbook.SheetNames);
+
+  if (recaps.length === 1) {
+    const { wsMatrix, wsScore, wsItem } = buildAnswerRecapSheets(recaps[0]);
+    XLSX.utils.book_append_sheet(
+      workbook,
+      wsMatrix,
+      makeUniqueSheetName('Jawaban & Status', usedNames)
+    );
+    XLSX.utils.book_append_sheet(
+      workbook,
+      wsScore,
+      makeUniqueSheetName('Skor Butir (1-0)', usedNames)
+    );
+    XLSX.utils.book_append_sheet(
+      workbook,
+      wsItem,
+      makeUniqueSheetName('Analisis Butir', usedNames)
+    );
+  } else {
+    for (const recap of recaps) {
+      const { wsMatrix, wsScore, wsItem } = buildAnswerRecapSheets(recap);
+      const tag = recap.exam.subject_name.replace(/[^a-zA-Z0-9_-]+/g, '_');
+      XLSX.utils.book_append_sheet(
+        workbook,
+        wsMatrix,
+        makeUniqueSheetName(`Jwb_${recap.exam.id}_${tag}`, usedNames)
+      );
+      XLSX.utils.book_append_sheet(
+        workbook,
+        wsScore,
+        makeUniqueSheetName(`Skor_${recap.exam.id}_${tag}`, usedNames)
+      );
+      XLSX.utils.book_append_sheet(
+        workbook,
+        wsItem,
+        makeUniqueSheetName(`Anls_${recap.exam.id}_${tag}`, usedNames)
+      );
+    }
+  }
+
+  return workbook;
+}
+
+export function exportAnswerRecapToExcel(recap: AnswerRecapResponse, classLabel = 'Semua_Kelas') {
+  const { wsMatrix, wsScore, wsItem } = buildAnswerRecapSheets(recap);
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, wsMatrix, 'Jawaban & Status');
   XLSX.utils.book_append_sheet(workbook, wsScore, 'Skor Butir (1-0)');
   XLSX.utils.book_append_sheet(workbook, wsItem, 'Analisis Butir');
 
-  const safeSubject = exam.subject_name.replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const safeSubject = recap.exam.subject_name.replace(/[^a-zA-Z0-9_-]+/g, '_');
   const safeClass = classLabel.replace(/[^a-zA-Z0-9_-]+/g, '_');
   XLSX.writeFile(workbook, `Rekap_Jawaban_${safeSubject}_${safeClass}.xlsx`);
 }

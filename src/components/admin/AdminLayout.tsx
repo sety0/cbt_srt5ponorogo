@@ -4,6 +4,7 @@ import {
   BookOpen,
   ClipboardList,
   Database,
+  HardDrive,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -27,6 +28,7 @@ const NAV_ITEMS = [
   { to: '/admin/nilai', label: 'Rekap Nilai', icon: Award },
   { to: '/admin/pengaturan', label: 'Pengaturan Sekolah', icon: Settings },
   { to: '/admin/supabase', label: 'Koneksi Supabase', icon: Database },
+  { to: '/admin/drive', label: 'Google Drive', icon: HardDrive },
 ];
 
 export const AdminLayout: React.FC = () => {

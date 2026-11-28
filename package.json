@@ -21,6 +21,7 @@
     "docx": "^9.16.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "firebase": "^13.4.0",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.9",
     "jszip": "^3.10.2",
