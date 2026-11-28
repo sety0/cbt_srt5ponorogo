@@ -22,10 +22,7 @@ export function useExamSync(options: UseExamSyncOptions = {}) {
     if (!state.session) return true;
     if (isSyncingRef.current) return false;
 
-    const idsToSync =
-      state.dirtyQuestionIds.length > 0
-        ? state.dirtyQuestionIds
-        : Object.keys(state.answers).map(Number);
+    const idsToSync = state.dirtyQuestionIds;
 
     if (idsToSync.length === 0) {
       setSyncStatus(navigator.onLine ? 'synced' : 'offline');
@@ -68,15 +65,16 @@ export function useExamSync(options: UseExamSyncOptions = {}) {
     }
   }, [markSynced, options, setSyncStatus]);
 
-  // Debounced background sync every 2000ms whenever dirty answers change
+  // Debounced background sync (~1.8-2.4s jittered) whenever dirty answers change
   useEffect(() => {
     if (!session || dirtyQuestionIds.length === 0) return;
     if (debounceRef.current) {
       window.clearTimeout(debounceRef.current);
     }
+    const delayMs = 1800 + Math.floor(Math.random() * 600);
     debounceRef.current = window.setTimeout(() => {
       void flushSyncNow();
-    }, 2000);
+    }, delayMs);
 
     return () => {
       if (debounceRef.current) {

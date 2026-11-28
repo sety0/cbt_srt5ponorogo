@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS institution_settings (
   academic_year TEXT NOT NULL,
   exam_event_name TEXT NOT NULL,
   default_kkm NUMERIC(5,2) NOT NULL DEFAULT 75.00,
-  proctor_pin TEXT NOT NULL DEFAULT '202601',
+  proctor_pin TEXT NOT NULL DEFAULT '202611',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -46,10 +46,16 @@ CREATE TABLE IF NOT EXISTS participants (
   id BIGSERIAL PRIMARY KEY,
   exam_number TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
+  gender TEXT NOT NULL DEFAULT '',
+  room TEXT NOT NULL DEFAULT '',
   class_name TEXT NOT NULL,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Pastikan kolom tambahan tersedia jika tabel participants sudah dibuat sebelumnya
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS gender TEXT NOT NULL DEFAULT '';
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS room TEXT NOT NULL DEFAULT '';
 
 -- 4. Bank Soal Eksakta & Visual
 CREATE TABLE IF NOT EXISTS questions (
@@ -123,8 +129,16 @@ CREATE INDEX IF NOT EXISTS idx_answers_session_id ON student_answers(session_id)
 CREATE INDEX IF NOT EXISTS idx_results_exam_participant ON exam_results(exam_id, participant_id);
 
 -- ============================================================================
--- ISOLASI KUNCI JAWABAN & ROW LEVEL SECURITY (RLS)
+-- HAK AKSES (GRANT) & ISOLASI KUNCI JAWABAN (ROW LEVEL SECURITY)
 -- ============================================================================
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON ALL ROUTINES IN SCHEMA public TO service_role;
+
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
+
 ALTER TABLE institution_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE exams ENABLE ROW LEVEL SECURITY;
 ALTER TABLE participants ENABLE ROW LEVEL SECURITY;
@@ -132,6 +146,35 @@ ALTER TABLE questions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE exam_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE student_answers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE exam_results ENABLE ROW LEVEL SECURITY;
+
+-- Kebijakan akses penuh untuk backend server (service_role) pada seluruh 7 tabel
+DROP POLICY IF EXISTS "Service role full access on institution_settings" ON institution_settings;
+CREATE POLICY "Service role full access on institution_settings"
+  ON institution_settings FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Service role full access on exams" ON exams;
+CREATE POLICY "Service role full access on exams"
+  ON exams FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Service role full access on participants" ON participants;
+CREATE POLICY "Service role full access on participants"
+  ON participants FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Service role full access on questions" ON questions;
+CREATE POLICY "Service role full access on questions"
+  ON questions FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Service role full access on exam_sessions" ON exam_sessions;
+CREATE POLICY "Service role full access on exam_sessions"
+  ON exam_sessions FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Service role full access on student_answers" ON student_answers;
+CREATE POLICY "Service role full access on student_answers"
+  ON student_answers FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Service role full access on exam_results" ON exam_results;
+CREATE POLICY "Service role full access on exam_results"
+  ON exam_results FOR ALL TO service_role USING (true) WITH CHECK (true);
 
 -- View publik untuk siswa TANPA kolom correct_answer
 CREATE OR REPLACE VIEW student_questions_view AS
@@ -141,11 +184,7 @@ CREATE OR REPLACE VIEW student_questions_view AS
          score_weight
   FROM questions;
 
--- Hanya role service_role / admin yang dapat mengakses langsung tabel sensitif
-DROP POLICY IF EXISTS "Service role full access on questions" ON questions;
-CREATE POLICY "Service role full access on questions"
-  ON questions FOR ALL
-  USING (auth.role() = 'service_role' OR (auth.jwt() ->> 'role') = 'admin');
+GRANT SELECT ON student_questions_view TO anon, authenticated, service_role;
 
 -- ============================================================================
 -- STORAGE BUCKET UNTUK LOGO SEKOLAH & GAMBAR STIMULUS SOAL
@@ -158,4 +197,7 @@ DROP POLICY IF EXISTS "Public read cbt-assets" ON storage.objects;
 CREATE POLICY "Public read cbt-assets"
   ON storage.objects FOR SELECT
   USING (bucket_id = 'cbt-assets');
+
+-- Segarkan cache skema PostgREST agar tabel & hak akses langsung aktif
+NOTIFY pgrst, 'reload schema';
 `;

@@ -316,8 +316,9 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
                 </label>
                 <input
                   type="number"
-                  min={1}
-                  step="0.5"
+                  min={0.01}
+                  max={999.99}
+                  step="any"
                   required
                   value={scoreWeight}
                   onChange={(e) => setScoreWeight(Number(e.target.value))}

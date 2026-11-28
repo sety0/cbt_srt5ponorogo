@@ -46,6 +46,8 @@ export interface Participant {
   id: number;
   exam_number: string;
   full_name: string;
+  gender: string;
+  room: string;
   class_name: string;
   is_active: boolean;
   created_at: string;
@@ -166,3 +168,45 @@ export interface AdminResultRow {
   violations_count: number;
   completed_at: string;
 }
+
+export interface AnswerRecapQuestion {
+  id: number;
+  question_number: number;
+  question_text: string;
+  correct_answer: OptionKey;
+  score_weight: number;
+  correct_count: number;
+  wrong_count: number;
+  empty_count: number;
+  correct_rate: number;
+}
+
+export interface AnswerRecapRow {
+  result_id: number;
+  session_id: number;
+  participant_id: number;
+  exam_number: string;
+  full_name: string;
+  class_name: string;
+  total_correct: number;
+  total_wrong: number;
+  total_empty: number;
+  final_score: number;
+  passing_status: PassingStatus;
+  session_status: SessionStatus;
+  violations_count: number;
+  completed_at: string;
+  answers: Array<OptionKey | null>;
+}
+
+export interface AnswerRecapResponse {
+  exam: {
+    id: number;
+    title: string;
+    subject_name: string;
+    kkm: number;
+  };
+  questions: AnswerRecapQuestion[];
+  rows: AnswerRecapRow[];
+}
+

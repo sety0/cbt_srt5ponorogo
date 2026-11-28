@@ -24,6 +24,9 @@ const db = new Database(path.join(DATA_DIR, 'cbt.db'));
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 db.pragma('synchronous = NORMAL');
+db.pragma('busy_timeout = 5000');
+db.pragma('cache_size = -16000');
+db.pragma('temp_store = MEMORY');
 
 export function initDatabase() {
   db.exec(`
@@ -34,7 +37,7 @@ export function initDatabase() {
       academic_year TEXT NOT NULL,
       exam_event_name TEXT NOT NULL,
       default_kkm REAL NOT NULL DEFAULT 75,
-      proctor_pin TEXT NOT NULL DEFAULT '202601',
+      proctor_pin TEXT NOT NULL DEFAULT '202611',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -56,6 +59,8 @@ export function initDatabase() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       exam_number TEXT NOT NULL UNIQUE,
       full_name TEXT NOT NULL,
+      gender TEXT NOT NULL DEFAULT '',
+      room TEXT NOT NULL DEFAULT '',
       class_name TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -165,6 +170,43 @@ export function initDatabase() {
     db.prepare(
       "UPDATE exams SET exam_token = 'BIND2026' WHERE exam_token = 'FIS2026'"
     ).run();
+    db.prepare(
+      "UPDATE institution_settings SET exam_event_name = 'Asesmen Sumatif Akhir Semester Ganjil' WHERE exam_event_name IN ('Asesmen Sumatif Akhir Semester (ASAS) 2026', 'Asesmen Sumatif Akhir Semester Ganjil 2026')"
+    ).run();
+    db.prepare(
+      "UPDATE institution_settings SET proctor_pin = '202611' WHERE proctor_pin = '202601'"
+    ).run();
+  }
+
+  const participantCols = (
+    db.prepare('PRAGMA table_info(participants)').all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  if (!participantCols.includes('gender')) {
+    db.prepare("ALTER TABLE participants ADD COLUMN gender TEXT NOT NULL DEFAULT ''").run();
+  }
+  if (!participantCols.includes('room')) {
+    db.prepare("ALTER TABLE participants ADD COLUMN room TEXT NOT NULL DEFAULT ''").run();
+  }
+
+  const seededParticipantMeta: Array<[string, string, string]> = [
+    ['2026-SMAIPA-001', 'Laki-laki', 'Ruang 1'],
+    ['2026-XII-002', 'Perempuan', 'Ruang 1'],
+    ['2026-XII-003', 'Laki-laki', 'Ruang 1'],
+    ['2026-XII-004', 'Perempuan', 'Ruang 1'],
+    ['2026-SMPA-002', 'Laki-laki', 'Ruang 2'],
+    ['2026-XII-006', 'Perempuan', 'Ruang 2'],
+    ['2026-XII-007', 'Laki-laki', 'Ruang 2'],
+    ['2026-XII-008', 'Perempuan', 'Ruang 2'],
+    ['2026-XII-009', 'Laki-laki', 'Ruang 3'],
+    ['2026-XII-010', 'Perempuan', 'Ruang 3'],
+    ['2026-XII-011', 'Laki-laki', 'Ruang 3'],
+    ['2026-XII-012', 'Perempuan', 'Ruang 3'],
+  ];
+  const backfillStmt = db.prepare(
+    "UPDATE participants SET gender = CASE WHEN TRIM(gender) = '' THEN ? ELSE gender END, room = CASE WHEN TRIM(room) = '' THEN ? ELSE room END WHERE exam_number = ?"
+  );
+  for (const [num, gender, room] of seededParticipantMeta) {
+    backfillStmt.run(gender, room, num);
   }
 }
 
@@ -178,9 +220,9 @@ function seedInitialData() {
       'Sekolah Rakyat Terintegrasi 5 Ponorogo',
       '/src/assets/images/regenerated_image_1794889064827.png',
       '2026/2027',
-      'Asesmen Sumatif Akhir Semester (ASAS) 2026',
+      'Asesmen Sumatif Akhir Semester Ganjil',
       75,
-      '202601'
+      '202611'
     );
 
     // Exams
@@ -424,28 +466,28 @@ function seedInitialData() {
 
     // Participants (12 siswa)
     const insertParticipant = db.prepare(`
-      INSERT INTO participants (exam_number, full_name, class_name, is_active)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO participants (exam_number, full_name, gender, room, class_name, is_active)
+      VALUES (?, ?, ?, ?, ?, ?)
     `);
 
     const seededParticipants = [
-      ['2026-SMAIPA-001', 'Agung Prasetya', 'SMA IPA', 1],
-      ['2026-XII-002', 'Siti Aisyah Nurhaliza', 'XII IPA 1', 1],
-      ['2026-XII-003', 'Muhammad Rizky Pratama', 'XII IPA 1', 1],
-      ['2026-XII-004', 'Nabila Putri Azzahra', 'XII IPA 1', 1],
-      ['2026-SMPA-002', 'Prasetya Agung', 'SMP A', 1],
-      ['2026-XII-006', 'Fatimah Az-Zahra', 'XII IPA 2', 1],
-      ['2026-XII-007', 'Fajar Nugroho Wijaya', 'XII IPA 2', 1],
-      ['2026-XII-008', 'Zahra Khairunnisa', 'XII IPA 2', 1],
-      ['2026-XII-009', 'Bagas Dwi Kurniawan', 'XII IPA 3', 1],
-      ['2026-XII-010', 'Aulia Rahmawati', 'XII IPA 3', 1],
-      ['2026-XII-011', 'Hendra Kusuma Putra', 'XII IPA 3', 1],
-      ['2026-XII-012', 'Rania Salsabila', 'XII IPA 3', 1],
+      ['2026-SMAIPA-001', 'Agung Prasetya', 'Laki-laki', 'Ruang 1', 'SMA IPA', 1],
+      ['2026-XII-002', 'Siti Aisyah Nurhaliza', 'Perempuan', 'Ruang 1', 'XII IPA 1', 1],
+      ['2026-XII-003', 'Muhammad Rizky Pratama', 'Laki-laki', 'Ruang 1', 'XII IPA 1', 1],
+      ['2026-XII-004', 'Nabila Putri Azzahra', 'Perempuan', 'Ruang 1', 'XII IPA 1', 1],
+      ['2026-SMPA-002', 'Prasetya Agung', 'Laki-laki', 'Ruang 2', 'SMP A', 1],
+      ['2026-XII-006', 'Fatimah Az-Zahra', 'Perempuan', 'Ruang 2', 'XII IPA 2', 1],
+      ['2026-XII-007', 'Fajar Nugroho Wijaya', 'Laki-laki', 'Ruang 2', 'XII IPA 2', 1],
+      ['2026-XII-008', 'Zahra Khairunnisa', 'Perempuan', 'Ruang 2', 'XII IPA 2', 1],
+      ['2026-XII-009', 'Bagas Dwi Kurniawan', 'Laki-laki', 'Ruang 3', 'XII IPA 3', 1],
+      ['2026-XII-010', 'Aulia Rahmawati', 'Perempuan', 'Ruang 3', 'XII IPA 3', 1],
+      ['2026-XII-011', 'Hendra Kusuma Putra', 'Laki-laki', 'Ruang 3', 'XII IPA 3', 1],
+      ['2026-XII-012', 'Rania Salsabila', 'Perempuan', 'Ruang 3', 'XII IPA 3', 1],
     ] as const;
 
     const participantIds: number[] = [];
     for (const p of seededParticipants) {
-      const res = insertParticipant.run(p[0], p[1], p[2], p[3]);
+      const res = insertParticipant.run(p[0], p[1], p[2], p[3], p[4], p[5]);
       participantIds.push(Number(res.lastInsertRowid));
     }
 

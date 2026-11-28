@@ -1,8 +1,19 @@
-import { Download, FileSpreadsheet, FileText } from 'lucide-react';
+import { Download, Eye, FileSpreadsheet, FileText, X } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../../lib/api';
-import { exportResultsToExcel, exportResultsToPdf } from '../../lib/export-utils';
-import type { AdminResultRow, Exam, InstitutionSettings } from '../../types/cbt';
+import {
+  exportAnswerRecapToExcel,
+  exportResultsToExcel,
+  exportResultsToPdf,
+} from '../../lib/export-utils';
+import type {
+  AdminResultRow,
+  AnswerRecapQuestion,
+  AnswerRecapResponse,
+  AnswerRecapRow,
+  Exam,
+  InstitutionSettings,
+} from '../../types/cbt';
 
 export const AdminResultsPage: React.FC = () => {
   const [exams, setExams] = useState<Exam[]>([]);
@@ -11,6 +22,15 @@ export const AdminResultsPage: React.FC = () => {
   const [selectedExamId, setSelectedExamId] = useState<string>('ALL');
   const [selectedClass, setSelectedClass] = useState<string>('ALL');
   const [loading, setLoading] = useState(true);
+  const [exportingAnswers, setExportingAnswers] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailModal, setDetailModal] = useState<{
+    exam: AnswerRecapResponse['exam'];
+    questions: AnswerRecapQuestion[];
+    student: AnswerRecapRow;
+  } | null>(null);
 
   const loadResults = useCallback(async (examFilter: string, classFilter: string) => {
     setLoading(true);
@@ -64,6 +84,73 @@ export const AdminResultsPage: React.FC = () => {
       ? 'Semua Paket Ujian'
       : exams.find((e) => String(e.id) === selectedExamId)?.title || 'Paket Ujian';
 
+  const handleExportAnswerMatrix = async () => {
+    setNotice(null);
+    let targetExamId = selectedExamId !== 'ALL' ? Number(selectedExamId) : 0;
+
+    if (!targetExamId) {
+      const uniqueExamIds = Array.from(new Set(results.map((r) => r.exam_id)));
+      if (uniqueExamIds.length === 1) {
+        targetExamId = uniqueExamIds[0];
+      } else {
+        setNotice(
+          'Pilih salah satu Paket Ujian pada dropdown "Filter Paket Ujian" terlebih dahulu untuk mengunduh matriks jawaban per soal.'
+        );
+        return;
+      }
+    }
+
+    setExportingAnswers(true);
+    try {
+      const params = new URLSearchParams({ exam_id: String(targetExamId) });
+      if (selectedClass !== 'ALL') {
+        params.set('class_name', selectedClass);
+      }
+      const recap = await apiFetch<AnswerRecapResponse>(
+        `/api/admin/results/answer-recap?${params.toString()}`,
+        { admin: true }
+      );
+      if (recap.rows.length === 0) {
+        setNotice('Belum ada data jawaban peserta untuk filter ujian dan kelas ini.');
+        return;
+      }
+      exportAnswerRecapToExcel(
+        recap,
+        selectedClass === 'ALL' ? 'Semua_Kelas' : selectedClass
+      );
+    } catch (err: any) {
+      setNotice(err?.message || 'Gagal menyiapkan ekspor rekapan jawaban per soal.');
+    } finally {
+      setExportingAnswers(false);
+    }
+  };
+
+  const handleOpenStudentDetail = async (row: AdminResultRow) => {
+    setNotice(null);
+    setDetailLoading(true);
+    try {
+      const params = new URLSearchParams({ exam_id: String(row.exam_id) });
+      const recap = await apiFetch<AnswerRecapResponse>(
+        `/api/admin/results/answer-recap?${params.toString()}`,
+        { admin: true }
+      );
+      const studentRow = recap.rows.find((item) => item.result_id === row.result_id);
+      if (!studentRow) {
+        setNotice('Rincian jawaban peserta tidak ditemukan.');
+        return;
+      }
+      setDetailModal({
+        exam: recap.exam,
+        questions: recap.questions,
+        student: studentRow,
+      });
+    } catch (err: any) {
+      setNotice(err?.message || 'Gagal memuat rincian jawaban peserta.');
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -72,12 +159,21 @@ export const AdminResultsPage: React.FC = () => {
             Rekapitulasi & Ekspor Nilai
           </h1>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Matriks nilai resmi peserta ujian dengan ekspor langsung ke format Excel (.xlsx) dan
-            PDF siap cetak.
+            Matriks nilai resmi peserta ujian, rekapan jawaban per butir soal, dan ekspor langsung
+            ke Excel (.xlsx) serta PDF siap cetak.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={results.length === 0 || exportingAnswers}
+            onClick={() => void handleExportAnswerMatrix()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 px-4 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-40 whitespace-nowrap"
+          >
+            <FileSpreadsheet className="h-4 w-4" />
+            {exportingAnswers ? 'Menyiapkan Rekap...' : 'Rekap Jawaban Per Soal (.xlsx)'}
+          </button>
           <button
             type="button"
             disabled={results.length === 0}
@@ -104,6 +200,20 @@ export const AdminResultsPage: React.FC = () => {
         </div>
       </div>
 
+      {notice && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center justify-between gap-3">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="rounded p-1 hover:bg-amber-200/50 dark:hover:bg-amber-900/50"
+            aria-label="Tutup pemberitahuan"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Filters */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
         <div>
@@ -114,6 +224,7 @@ export const AdminResultsPage: React.FC = () => {
             value={selectedExamId}
             onChange={(e) => {
               const val = e.target.value;
+              setNotice(null);
               setSelectedExamId(val);
               void loadResults(val, selectedClass);
             }}
@@ -135,6 +246,7 @@ export const AdminResultsPage: React.FC = () => {
             value={selectedClass}
             onChange={(e) => {
               const val = e.target.value;
+              setNotice(null);
               setSelectedClass(val);
               void loadResults(selectedExamId, val);
             }}
@@ -203,6 +315,7 @@ export const AdminResultsPage: React.FC = () => {
                   <th className="px-4 py-3 font-semibold text-right">Skor Akhir</th>
                   <th className="px-4 py-3 font-semibold">Kelulusan</th>
                   <th className="px-4 py-3 font-semibold">Integritas</th>
+                  <th className="px-4 py-3 font-semibold text-right">Jawaban</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -242,6 +355,17 @@ export const AdminResultsPage: React.FC = () => {
                         <span className="text-slate-500">Normal ({r.violations_count}x)</span>
                       )}
                     </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        disabled={detailLoading}
+                        onClick={() => void handleOpenStudentDetail(r)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        Detail
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -249,6 +373,123 @@ export const AdminResultsPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Per-Student Answer Breakdown Modal */}
+      {detailModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Rincian Jawaban Per Soal — {detailModal.student.full_name}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-mono font-semibold">{detailModal.student.exam_number}</span>{' '}
+                  · {detailModal.student.class_name} · {detailModal.exam.subject_name} (
+                  {detailModal.exam.title})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailModal(null)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Tutup detail jawaban"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 px-6 py-3 text-xs">
+              <div>
+                <span className="text-slate-500">Skor Akhir: </span>
+                <strong className="font-mono text-slate-900 dark:text-white">
+                  {detailModal.student.final_score.toFixed(2)}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500">Benar: </span>
+                <strong className="font-mono text-emerald-600 dark:text-emerald-400">
+                  {detailModal.student.total_correct}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500">Salah: </span>
+                <strong className="font-mono text-rose-600 dark:text-rose-400">
+                  {detailModal.student.total_wrong}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500">Kosong: </span>
+                <strong className="font-mono text-slate-600 dark:text-slate-300">
+                  {detailModal.student.total_empty}
+                </strong>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-6 py-4">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="px-3 py-2.5 font-semibold w-14">No.</th>
+                    <th className="px-3 py-2.5 font-semibold">Ringkasan Pertanyaan</th>
+                    <th className="px-3 py-2.5 font-semibold text-center w-20">Kunci</th>
+                    <th className="px-3 py-2.5 font-semibold text-center w-28">Jawaban Siswa</th>
+                    <th className="px-3 py-2.5 font-semibold text-center w-24">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {detailModal.questions.map((q, idx) => {
+                    const selected = detailModal.student.answers[idx];
+                    const isEmpty = !selected;
+                    const isCorrect = !isEmpty && selected === q.correct_answer;
+                    const cleanSnippet = q.question_text.replace(/\s+/g, ' ').trim();
+                    return (
+                      <tr key={q.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="px-3 py-2.5 font-mono font-semibold">#{q.question_number}</td>
+                        <td className="px-3 py-2.5 text-slate-700 dark:text-slate-200">
+                          {cleanSnippet.length > 130
+                            ? `${cleanSnippet.slice(0, 130)}…`
+                            : cleanSnippet}
+                        </td>
+                        <td className="px-3 py-2.5 text-center font-mono font-bold text-slate-900 dark:text-white">
+                          {q.correct_answer}
+                        </td>
+                        <td className="px-3 py-2.5 text-center font-mono font-bold">
+                          {selected || '-'}
+                        </td>
+                        <td className="px-3 py-2.5 text-center font-semibold">
+                          {isEmpty ? (
+                            <span className="text-slate-500">Kosong</span>
+                          ) : isCorrect ? (
+                            <span className="text-emerald-600 dark:text-emerald-400">Benar</span>
+                          ) : (
+                            <span className="text-rose-600 dark:text-rose-400">Salah</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-200 dark:border-slate-800 px-6 py-3.5">
+              <button
+                type="button"
+                onClick={() => setDetailModal(null)}
+                className="rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
+

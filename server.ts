@@ -8,10 +8,14 @@ import { db, gradeExamSession, initDatabase, UPLOAD_DIRECTORY } from './src/serv
 import { POSTGRES_SCHEMA_BLUEPRINT } from './src/server/postgresBlueprint.ts';
 import {
   deleteSupabaseRows,
+  flushPendingLocalChangesBeforePull,
   getSanitizedSupabaseConfig,
   hydrateFromSupabaseOnStartup,
   pullMasterDataFromSupabase,
   pushLocalDataToSupabase,
+  resetSupabaseAutoSyncBackoff,
+  syncExamPackageToSupabaseNow,
+  syncParticipantsToSupabaseNow,
   testSupabaseConnection,
   triggerAutoPushToSupabase,
   uploadImageToSupabaseStorage,
@@ -24,8 +28,8 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_SECRET =
   process.env.ADMIN_AUTH_SECRET || 'cbt-madrasah-proktor-secret-key-2026';
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@sekolah.sch.id';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'proktor2026';
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'ProktorSRT5';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'cbtsrt5ponorogosukses';
 
 app.use(express.json({ limit: '4mb' }));
 app.use('/uploads', express.static(UPLOAD_DIRECTORY));
@@ -163,7 +167,7 @@ app.post('/api/student/login', (req, res) => {
   const { exam_number, full_name, exam_id, token } = parsed.data;
 
   const participant = db
-    .prepare('SELECT id, exam_number, full_name, class_name, is_active, created_at FROM participants WHERE UPPER(exam_number) = UPPER(?)')
+    .prepare('SELECT id, exam_number, full_name, gender, room, class_name, is_active, created_at FROM participants WHERE UPPER(exam_number) = UPPER(?)')
     .get(exam_number) as any;
 
   if (!participant) {
@@ -277,7 +281,7 @@ app.post('/api/student/login', (req, res) => {
     session = db
       .prepare('SELECT * FROM exam_sessions WHERE id = ?')
       .get(Number(insertRes.lastInsertRowid));
-    triggerAutoPushToSupabase();
+    triggerAutoPushToSupabase({ scope: 'runtime', sessionId: Number(session.id) });
   }
 
   // Order questions by session.question_order (NEVER exposing correct_answer)
@@ -383,7 +387,7 @@ app.post('/api/student/sync', (req, res) => {
   });
 
   syncTx();
-  triggerAutoPushToSupabase();
+  triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id });
   res.json({ ok: true, synced_at: now, server_now: now, session_status: session.status });
 });
 
@@ -457,7 +461,7 @@ app.post('/api/student/violation', (req, res) => {
 
   if (newCount >= 3) {
     const result = gradeExamSession(session_id, 'flagged_cheating');
-    triggerAutoPushToSupabase();
+    triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id, urgent: true });
     res.json({
       violations_count: newCount,
       max_violations: 3,
@@ -467,7 +471,7 @@ app.post('/api/student/violation', (req, res) => {
     return;
   }
 
-  triggerAutoPushToSupabase();
+  triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id });
   res.json({
     violations_count: newCount,
     max_violations: 3,
@@ -524,7 +528,7 @@ app.post('/api/student/submit', (req, res) => {
     session_id,
     session.status === 'flagged_cheating' ? 'flagged_cheating' : 'completed'
   );
-  triggerAutoPushToSupabase();
+  triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id, urgent: true });
 
   res.json({ ok: true, result });
 });
@@ -546,7 +550,7 @@ app.get('/api/student/result/:sessionId', (req, res) => {
     .prepare('SELECT id, title, subject_name, kkm, show_result_to_student FROM exams WHERE id = ?')
     .get(session.exam_id) as any;
   const participant = db
-    .prepare('SELECT id, exam_number, full_name, class_name, is_active, created_at FROM participants WHERE id = ?')
+    .prepare('SELECT id, exam_number, full_name, gender, room, class_name, is_active, created_at FROM participants WHERE id = ?')
     .get(session.participant_id) as any;
   const institution = db
     .prepare(
@@ -781,11 +785,13 @@ app.get('/api/admin/participants', requireAdmin, (_req, res) => {
 const participantSchema = z.object({
   exam_number: z.string().trim().min(2, 'Nomor peserta minimal 2 karakter'),
   full_name: z.string().trim().min(2, 'Nama lengkap minimal 2 karakter'),
+  gender: z.string().trim().max(30).optional().default(''),
+  room: z.string().trim().max(50).optional().default(''),
   class_name: z.string().trim().min(1, 'Kelas wajib diisi'),
   is_active: z.boolean().default(true),
 });
 
-app.post('/api/admin/participants', requireAdmin, (req, res) => {
+app.post('/api/admin/participants', requireAdmin, async (req, res) => {
   const parsed = participantSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data peserta tidak valid' });
@@ -794,18 +800,24 @@ app.post('/api/admin/participants', requireAdmin, (req, res) => {
 
   try {
     const info = db
-      .prepare('INSERT INTO participants (exam_number, full_name, class_name, is_active) VALUES (?, ?, ?, ?)')
+      .prepare('INSERT INTO participants (exam_number, full_name, gender, room, class_name, is_active) VALUES (?, ?, ?, ?, ?, ?)')
       .run(
         parsed.data.exam_number,
         parsed.data.full_name,
+        parsed.data.gender,
+        parsed.data.room,
         parsed.data.class_name,
         parsed.data.is_active ? 1 : 0
       );
     const created = db
       .prepare('SELECT * FROM participants WHERE id = ?')
       .get(Number(info.lastInsertRowid)) as any;
-    triggerAutoPushToSupabase();
-    res.status(201).json({ participant: { ...created, is_active: Boolean(created.is_active) } });
+    const sync = await syncParticipantsToSupabaseNow();
+    res.status(201).json({
+      participant: { ...created, is_active: Boolean(created.is_active) },
+      cloud_synced: sync.ok,
+      cloud_message: sync.message,
+    });
   } catch (err: any) {
     if (String(err?.message).includes('UNIQUE')) {
       res.status(409).json({ error: `Nomor peserta ${parsed.data.exam_number} sudah terdaftar.` });
@@ -815,7 +827,7 @@ app.post('/api/admin/participants', requireAdmin, (req, res) => {
   }
 });
 
-app.put('/api/admin/participants/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/participants/:id', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const parsed = participantSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -825,17 +837,23 @@ app.put('/api/admin/participants/:id', requireAdmin, (req, res) => {
 
   try {
     db.prepare(
-      'UPDATE participants SET exam_number = ?, full_name = ?, class_name = ?, is_active = ? WHERE id = ?'
+      'UPDATE participants SET exam_number = ?, full_name = ?, gender = ?, room = ?, class_name = ?, is_active = ? WHERE id = ?'
     ).run(
       parsed.data.exam_number,
       parsed.data.full_name,
+      parsed.data.gender,
+      parsed.data.room,
       parsed.data.class_name,
       parsed.data.is_active ? 1 : 0,
       id
     );
     const updated = db.prepare('SELECT * FROM participants WHERE id = ?').get(id) as any;
-    triggerAutoPushToSupabase();
-    res.json({ participant: { ...updated, is_active: Boolean(updated.is_active) } });
+    const sync = await syncParticipantsToSupabaseNow();
+    res.json({
+      participant: { ...updated, is_active: Boolean(updated.is_active) },
+      cloud_synced: sync.ok,
+      cloud_message: sync.message,
+    });
   } catch (err: any) {
     if (String(err?.message).includes('UNIQUE')) {
       res.status(409).json({ error: `Nomor peserta ${parsed.data.exam_number} sudah digunakan.` });
@@ -845,10 +863,10 @@ app.put('/api/admin/participants/:id', requireAdmin, (req, res) => {
   }
 });
 
-app.delete('/api/admin/participants/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/participants/:id', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   db.prepare('DELETE FROM participants WHERE id = ?').run(id);
-  void deleteSupabaseRows('participants', `id=eq.${id}`);
+  await deleteSupabaseRows('participants', `id=eq.${id}`);
   res.json({ ok: true });
 });
 
@@ -857,6 +875,8 @@ const importParticipantsSchema = z.object({
     z.object({
       exam_number: z.string().trim().min(1),
       full_name: z.string().trim().min(1),
+      gender: z.string().trim().max(30).optional().default(''),
+      room: z.string().trim().max(50).optional().default(''),
       class_name: z.string().trim().min(1),
       is_active: z.boolean().optional().default(true),
     })
@@ -864,7 +884,7 @@ const importParticipantsSchema = z.object({
   skip_duplicates: z.boolean().optional().default(true),
 });
 
-app.post('/api/admin/participants/import', requireAdmin, (req, res) => {
+app.post('/api/admin/participants/import', requireAdmin, async (req, res) => {
   const parsed = importParticipantsSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Format data import peserta tidak valid' });
@@ -882,7 +902,7 @@ app.post('/api/admin/participants/import', requireAdmin, (req, res) => {
   );
 
   const insertStmt = db.prepare(
-    'INSERT INTO participants (exam_number, full_name, class_name, is_active) VALUES (?, ?, ?, ?)'
+    'INSERT INTO participants (exam_number, full_name, gender, room, class_name, is_active) VALUES (?, ?, ?, ?, ?, ?)'
   );
 
   const tx = db.transaction(() => {
@@ -894,14 +914,27 @@ app.post('/api/admin/participants/import', requireAdmin, (req, res) => {
         continue;
       }
       existingSet.add(norm);
-      insertStmt.run(row.exam_number, row.full_name, row.class_name, row.is_active ? 1 : 0);
+      insertStmt.run(
+        row.exam_number,
+        row.full_name,
+        row.gender || '',
+        row.room || '',
+        row.class_name,
+        row.is_active ? 1 : 0
+      );
       inserted += 1;
     }
   });
 
   tx();
-  triggerAutoPushToSupabase();
-  res.json({ inserted, skipped, duplicates });
+  const sync = await syncParticipantsToSupabaseNow();
+  res.json({
+    inserted,
+    skipped,
+    duplicates,
+    cloud_synced: sync.ok,
+    cloud_message: sync.message,
+  });
 });
 
 // Exams CRUD
@@ -933,7 +966,7 @@ const examSchema = z.object({
   show_result_to_student: z.boolean(),
 });
 
-app.post('/api/admin/exams', requireAdmin, (req, res) => {
+app.post('/api/admin/exams', requireAdmin, async (req, res) => {
   const parsed = examSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data ujian tidak valid' });
@@ -959,7 +992,7 @@ app.post('/api/admin/exams', requireAdmin, (req, res) => {
     );
 
   const created = db.prepare('SELECT * FROM exams WHERE id = ?').get(Number(info.lastInsertRowid)) as any;
-  triggerAutoPushToSupabase();
+  const sync = await syncExamPackageToSupabaseNow(Number(created.id));
   res.status(201).json({
     exam: {
       ...created,
@@ -968,10 +1001,12 @@ app.post('/api/admin/exams', requireAdmin, (req, res) => {
       show_result_to_student: Boolean(created.show_result_to_student),
       question_count: 0,
     },
+    cloud_synced: sync.ok,
+    cloud_message: sync.message,
   });
 });
 
-app.put('/api/admin/exams/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/exams/:id', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const parsed = examSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -1002,7 +1037,7 @@ app.put('/api/admin/exams/:id', requireAdmin, (req, res) => {
       'SELECT e.*, (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.id) AS question_count FROM exams e WHERE e.id = ?'
     )
     .get(id) as any;
-  triggerAutoPushToSupabase();
+  const sync = await syncExamPackageToSupabaseNow(id);
   res.json({
     exam: {
       ...updated,
@@ -1010,13 +1045,15 @@ app.put('/api/admin/exams/:id', requireAdmin, (req, res) => {
       randomize_questions: Boolean(updated.randomize_questions),
       show_result_to_student: Boolean(updated.show_result_to_student),
     },
+    cloud_synced: sync.ok,
+    cloud_message: sync.message,
   });
 });
 
-app.delete('/api/admin/exams/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/exams/:id', requireAdmin, async (req, res) => {
   const examId = Number(req.params.id);
   db.prepare('DELETE FROM exams WHERE id = ?').run(examId);
-  void deleteSupabaseRows('exams', `id=eq.${examId}`);
+  await deleteSupabaseRows('exams', `id=eq.${examId}`);
   res.json({ ok: true });
 });
 
@@ -1049,10 +1086,10 @@ const questionSchema = z.object({
   option_d_image: z.string().nullable().optional(),
   option_e_image: z.string().nullable().optional(),
   correct_answer: z.enum(['A', 'B', 'C', 'D', 'E']),
-  score_weight: z.number().min(0.1).max(1000).default(1),
+  score_weight: z.number().min(0.01).max(999.99).default(1),
 });
 
-app.post('/api/admin/questions', requireAdmin, (req, res) => {
+app.post('/api/admin/questions', requireAdmin, async (req, res) => {
   const parsed = questionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data soal tidak valid' });
@@ -1087,8 +1124,12 @@ app.post('/api/admin/questions', requireAdmin, (req, res) => {
       q.score_weight
     );
   const created = db.prepare('SELECT * FROM questions WHERE id = ?').get(Number(info.lastInsertRowid));
-  triggerAutoPushToSupabase();
-  res.status(201).json({ question: created });
+  const sync = await syncExamPackageToSupabaseNow(q.exam_id);
+  res.status(201).json({
+    question: created,
+    cloud_synced: sync.ok,
+    cloud_message: sync.message,
+  });
 });
 
 const bulkQuestionItemSchema = questionSchema.omit({ exam_id: true });
@@ -1152,15 +1193,94 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
   });
 
   tx();
-  if (replace_existing) {
-    await deleteSupabaseRows('questions', `exam_id=eq.${exam_id}`);
-  }
-  triggerAutoPushToSupabase();
-  res.status(201).json({ inserted: questions.length, replaced: replace_existing });
+  const sync = await syncExamPackageToSupabaseNow(exam_id, {
+    replaceExistingQuestions: replace_existing,
+  });
+  res.status(201).json({
+    inserted: questions.length,
+    replaced: replace_existing,
+    cloud_synced: sync.ok,
+    cloud_message: sync.message,
+  });
 });
 
-app.put('/api/admin/questions/:id', requireAdmin, (req, res) => {
+const bulkWeightsSchema = z.object({
+  exam_id: z.number().int().positive(),
+  recalculate_results: z.boolean().optional().default(true),
+  weights: z
+    .array(
+      z.object({
+        id: z.number().int().positive(),
+        score_weight: z.number().min(0.01).max(999.99),
+      })
+    )
+    .min(1, 'Minimal 1 soal untuk diperbarui bobotnya')
+    .max(500, 'Maksimal 500 soal dalam satu pembaruan bobot'),
+});
+
+app.put('/api/admin/questions/weights', requireAdmin, async (req, res) => {
+  const parsed = bulkWeightsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Format pembobotan tidak valid' });
+    return;
+  }
+
+  const { exam_id, recalculate_results, weights } = parsed.data;
+  const exam = db.prepare('SELECT id FROM exams WHERE id = ?').get(exam_id);
+  if (!exam) {
+    res.status(404).json({ error: 'Paket ujian tidak ditemukan.' });
+    return;
+  }
+
+  const updateStmt = db.prepare(
+    'UPDATE questions SET score_weight = ? WHERE id = ? AND exam_id = ?'
+  );
+
+  let updatedCount = 0;
+  const tx = db.transaction(() => {
+    for (const item of weights) {
+      const normalizedWeight = Math.round(item.score_weight * 100) / 100;
+      const info = updateStmt.run(normalizedWeight, item.id, exam_id);
+      updatedCount += info.changes;
+    }
+  });
+  tx();
+
+  let recalculatedCount = 0;
+  if (recalculate_results) {
+    const finishedSessions = db
+      .prepare(
+        `SELECT id, status
+         FROM exam_sessions
+         WHERE exam_id = ? AND status IN ('completed', 'flagged_cheating')`
+      )
+      .all(exam_id) as Array<{ id: number; status: 'completed' | 'flagged_cheating' }>;
+
+    for (const session of finishedSessions) {
+      gradeExamSession(session.id, session.status);
+      recalculatedCount += 1;
+    }
+  }
+
+  const sync = await syncExamPackageToSupabaseNow(exam_id);
+  if (recalculatedCount > 0) {
+    triggerAutoPushToSupabase();
+  }
+  res.json({
+    ok: true,
+    updated_count: updatedCount,
+    recalculated_count: recalculatedCount,
+    cloud_synced: sync.ok,
+    cloud_message: sync.message,
+  });
+});
+
+app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID soal tidak valid' });
+    return;
+  }
   const parsed = questionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data soal tidak valid' });
@@ -1190,18 +1310,22 @@ app.put('/api/admin/questions/:id', requireAdmin, (req, res) => {
     q.option_d_image || null,
     q.option_e_image || null,
     q.correct_answer,
-    q.score_weight,
+    Math.round(q.score_weight * 100) / 100,
     id
   );
   const updated = db.prepare('SELECT * FROM questions WHERE id = ?').get(id);
-  triggerAutoPushToSupabase();
-  res.json({ question: updated });
+  const sync = await syncExamPackageToSupabaseNow(q.exam_id);
+  res.json({
+    question: updated,
+    cloud_synced: sync.ok,
+    cloud_message: sync.message,
+  });
 });
 
-app.delete('/api/admin/questions/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
   const qId = Number(req.params.id);
   db.prepare('DELETE FROM questions WHERE id = ?').run(qId);
-  void deleteSupabaseRows('questions', `id=eq.${qId}`);
+  await deleteSupabaseRows('questions', `id=eq.${qId}`);
   res.json({ ok: true });
 });
 
@@ -1300,7 +1424,7 @@ app.post('/api/admin/sessions/:sessionId/force-finish', requireAdmin, (req, res)
     return;
   }
   const result = gradeExamSession(sessionId, 'completed');
-  triggerAutoPushToSupabase();
+  triggerAutoPushToSupabase({ scope: 'runtime', sessionId, urgent: true });
   res.json({ ok: true, result });
 });
 
@@ -1348,6 +1472,154 @@ app.get('/api/admin/results', requireAdmin, (req, res) => {
   const results = db.prepare(query).all(...params);
   res.json({ results });
 });
+
+app.get('/api/admin/results/answer-recap', requireAdmin, (req, res) => {
+  const examId = Number(req.query.exam_id);
+  const classFilter = req.query.class_name ? String(req.query.class_name).trim() : null;
+
+  if (!Number.isInteger(examId) || examId <= 0) {
+    res.status(400).json({ error: 'Parameter exam_id wajib dipilih untuk melihat rekapan jawaban per soal.' });
+    return;
+  }
+
+  const exam = db
+    .prepare('SELECT id, title, subject_name, kkm FROM exams WHERE id = ?')
+    .get(examId) as { id: number; title: string; subject_name: string; kkm: number } | undefined;
+
+  if (!exam) {
+    res.status(404).json({ error: 'Paket ujian tidak ditemukan.' });
+    return;
+  }
+
+  const rawQuestions = db
+    .prepare(
+      `SELECT id, question_number, question_text, correct_answer, score_weight
+       FROM questions
+       WHERE exam_id = ?
+       ORDER BY question_number ASC, id ASC`
+    )
+    .all(examId) as Array<{
+    id: number;
+    question_number: number;
+    question_text: string;
+    correct_answer: 'A' | 'B' | 'C' | 'D' | 'E';
+    score_weight: number;
+  }>;
+
+  let resultQuery = `
+    SELECT
+      er.id AS result_id,
+      er.session_id,
+      er.participant_id,
+      p.exam_number,
+      p.full_name,
+      p.class_name,
+      er.total_correct,
+      er.total_wrong,
+      er.total_empty,
+      er.final_score,
+      er.passing_status,
+      es.status AS session_status,
+      es.violations_count,
+      er.completed_at
+    FROM exam_results er
+    JOIN participants p ON p.id = er.participant_id
+    JOIN exam_sessions es ON es.id = er.session_id
+    WHERE er.exam_id = ?
+  `;
+  const resultParams: any[] = [examId];
+
+  if (classFilter && classFilter !== 'ALL') {
+    resultQuery += ' AND p.class_name = ?';
+    resultParams.push(classFilter);
+  }
+  resultQuery += ' ORDER BY p.class_name ASC, p.full_name ASC, er.id ASC';
+
+  const resultRows = db.prepare(resultQuery).all(...resultParams) as Array<{
+    result_id: number;
+    session_id: number;
+    participant_id: number;
+    exam_number: string;
+    full_name: string;
+    class_name: string;
+    total_correct: number;
+    total_wrong: number;
+    total_empty: number;
+    final_score: number;
+    passing_status: 'LULUS' | 'BELUM LULUS';
+    session_status: 'in_progress' | 'completed' | 'flagged_cheating';
+    violations_count: number;
+    completed_at: string;
+  }>;
+
+  let answerQuery = `
+    SELECT sa.session_id, sa.question_id, sa.selected_option
+    FROM student_answers sa
+    JOIN exam_results er ON er.session_id = sa.session_id
+    JOIN participants p ON p.id = er.participant_id
+    WHERE er.exam_id = ?
+  `;
+  const answerParams: any[] = [examId];
+  if (classFilter && classFilter !== 'ALL') {
+    answerQuery += ' AND p.class_name = ?';
+    answerParams.push(classFilter);
+  }
+
+  const rawAnswers = db.prepare(answerQuery).all(...answerParams) as Array<{
+    session_id: number;
+    question_id: number;
+    selected_option: 'A' | 'B' | 'C' | 'D' | 'E' | null;
+  }>;
+
+  const answerMap = new Map<number, Map<number, 'A' | 'B' | 'C' | 'D' | 'E' | null>>();
+  for (const ans of rawAnswers) {
+    let byQ = answerMap.get(ans.session_id);
+    if (!byQ) {
+      byQ = new Map();
+      answerMap.set(ans.session_id, byQ);
+    }
+    byQ.set(ans.question_id, ans.selected_option);
+  }
+
+  const questionStats = rawQuestions.map((q) => ({
+    ...q,
+    correct_count: 0,
+    wrong_count: 0,
+    empty_count: 0,
+    correct_rate: 0,
+  }));
+
+  const rows = resultRows.map((row) => {
+    const byQ = answerMap.get(row.session_id);
+    const answers = rawQuestions.map((q, idx) => {
+      const selected = byQ?.get(q.id) ?? null;
+      if (!selected) {
+        questionStats[idx].empty_count += 1;
+      } else if (selected === q.correct_answer) {
+        questionStats[idx].correct_count += 1;
+      } else {
+        questionStats[idx].wrong_count += 1;
+      }
+      return selected;
+    });
+    return {
+      ...row,
+      answers,
+    };
+  });
+
+  const totalStudents = rows.length;
+  for (const qs of questionStats) {
+    qs.correct_rate = totalStudents > 0 ? Number(((qs.correct_count / totalStudents) * 100).toFixed(1)) : 0;
+  }
+
+  res.json({
+    exam,
+    questions: questionStats,
+    rows,
+  });
+});
+
 
 // ============================================================================
 // SUPABASE API CONFIGURATION & SYNC PROXY ROUTES (ADMIN ONLY)
@@ -1405,10 +1677,12 @@ app.put('/api/admin/supabase/config', requireAdmin, (req, res) => {
     new Date().toISOString()
   );
 
+  resetSupabaseAutoSyncBackoff();
   res.json({ config: getSanitizedSupabaseConfig() });
 });
 
 app.post('/api/admin/supabase/test', requireAdmin, async (req, res) => {
+  resetSupabaseAutoSyncBackoff();
   const body = req.body || {};
   const result = await testSupabaseConnection({
     supabase_url: typeof body.supabase_url === 'string' ? body.supabase_url : undefined,
@@ -1422,8 +1696,9 @@ app.post('/api/admin/supabase/test', requireAdmin, async (req, res) => {
 });
 
 app.post('/api/admin/supabase/sync-push', requireAdmin, async (_req, res) => {
+  resetSupabaseAutoSyncBackoff();
   try {
-    const result = await pushLocalDataToSupabase();
+    const result = await pushLocalDataToSupabase({ pruneRemoteDeleted: true });
     res.json({ ...result, config: getSanitizedSupabaseConfig() });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Gagal mengirim data ke Supabase.' });
@@ -1431,9 +1706,11 @@ app.post('/api/admin/supabase/sync-push', requireAdmin, async (_req, res) => {
 });
 
 app.post('/api/admin/supabase/sync-pull', requireAdmin, async (_req, res) => {
+  resetSupabaseAutoSyncBackoff();
   try {
+    const preFlushed = await flushPendingLocalChangesBeforePull();
     const result = await pullMasterDataFromSupabase({ replaceLocalIfHasData: true });
-    res.json({ ...result, config: getSanitizedSupabaseConfig() });
+    res.json({ ...result, pre_flushed: preFlushed, config: getSanitizedSupabaseConfig() });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Gagal menarik data dari Supabase.' });
   }
@@ -1448,7 +1725,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1460,9 +1737,11 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`CBT Server running on http://0.0.0.0:${PORT}`);
   });
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
 }
 
 startServer();

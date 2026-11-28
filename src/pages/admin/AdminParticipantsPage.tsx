@@ -28,10 +28,13 @@ export const AdminParticipantsPage: React.FC = () => {
 
   const [examNumber, setExamNumber] = useState('');
   const [fullName, setFullName] = useState('');
+  const [gender, setGender] = useState('');
+  const [room, setRoom] = useState('');
   const [className, setClassName] = useState('');
   const [isActive, setIsActive] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [printingCards, setPrintingCards] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -64,6 +67,8 @@ export const AdminParticipantsPage: React.FC = () => {
         return (
           p.exam_number.toLowerCase().includes(q) ||
           p.full_name.toLowerCase().includes(q) ||
+          (p.gender || '').toLowerCase().includes(q) ||
+          (p.room || '').toLowerCase().includes(q) ||
           p.class_name.toLowerCase().includes(q)
         );
       }
@@ -75,6 +80,8 @@ export const AdminParticipantsPage: React.FC = () => {
     setFormError(null);
     setExamNumber('');
     setFullName('');
+    setGender('');
+    setRoom('');
     setClassName('');
     setIsActive(true);
     setFormModal({ open: true, editing: null });
@@ -84,6 +91,8 @@ export const AdminParticipantsPage: React.FC = () => {
     setFormError(null);
     setExamNumber(p.exam_number);
     setFullName(p.full_name);
+    setGender(p.gender || '');
+    setRoom(p.room || '');
     setClassName(p.class_name);
     setIsActive(p.is_active);
     setFormModal({ open: true, editing: p });
@@ -97,6 +106,8 @@ export const AdminParticipantsPage: React.FC = () => {
       const payload = {
         exam_number: examNumber.trim(),
         full_name: fullName.trim(),
+        gender: gender.trim(),
+        room: room.trim(),
         class_name: className.trim(),
         is_active: isActive,
       };
@@ -142,12 +153,19 @@ export const AdminParticipantsPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            disabled={filtered.length === 0}
-            onClick={() => exportParticipantCardsPdf(filtered, institution)}
+            disabled={filtered.length === 0 || printingCards}
+            onClick={async () => {
+              setPrintingCards(true);
+              try {
+                await exportParticipantCardsPdf(filtered, institution);
+              } finally {
+                setPrintingCards(false);
+              }
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
           >
             <Printer className="h-4 w-4" />
-            Cetak Kartu PDF
+            {printingCards ? 'Menyiapkan PDF...' : 'Cetak Kartu PDF'}
           </button>
           <button
             type="button"
@@ -176,7 +194,7 @@ export const AdminParticipantsPage: React.FC = () => {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari nomor peserta, nama, atau kelas..."
+            placeholder="Cari nomor peserta, nama, ruang, atau kelas..."
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-2 text-xs"
           />
         </div>
@@ -215,6 +233,8 @@ export const AdminParticipantsPage: React.FC = () => {
                 <tr>
                   <th className="px-5 py-3 font-semibold">No. Peserta</th>
                   <th className="px-5 py-3 font-semibold">Nama Lengkap</th>
+                  <th className="px-5 py-3 font-semibold">Jenis Kelamin</th>
+                  <th className="px-5 py-3 font-semibold">Ruang</th>
                   <th className="px-5 py-3 font-semibold">Kelas / Rombel</th>
                   <th className="px-5 py-3 font-semibold">Status</th>
                   <th className="px-5 py-3 font-semibold text-right">Aksi</th>
@@ -226,6 +246,12 @@ export const AdminParticipantsPage: React.FC = () => {
                     <td className="px-5 py-3 font-mono font-semibold">{p.exam_number}</td>
                     <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100">
                       {p.full_name}
+                    </td>
+                    <td className="px-5 py-3 text-slate-600 dark:text-slate-300">
+                      {p.gender || '-'}
+                    </td>
+                    <td className="px-5 py-3 text-slate-600 dark:text-slate-300">
+                      {p.room || '-'}
                     </td>
                     <td className="px-5 py-3">{p.class_name}</td>
                     <td className="px-5 py-3">
@@ -317,6 +343,31 @@ export const AdminParticipantsPage: React.FC = () => {
                   placeholder="Nama lengkap siswa"
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Jenis Kelamin</label>
+                  <select
+                    value={gender}
+                    onChange={(e) => setGender(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  >
+                    <option value="">Pilih...</option>
+                    <option value="Laki-laki">Laki-laki</option>
+                    <option value="Perempuan">Perempuan</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Ruang</label>
+                  <input
+                    type="text"
+                    value={room}
+                    onChange={(e) => setRoom(e.target.value)}
+                    placeholder="Ruang 1"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
               </div>
 
               <div>

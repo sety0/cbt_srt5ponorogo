@@ -7,6 +7,8 @@ import { downloadParticipantTemplateExcel } from '../../lib/export-utils';
 interface ParsedRow {
   exam_number: string;
   full_name: string;
+  gender: string;
+  room: string;
   class_name: string;
   is_active: boolean;
 }
@@ -52,6 +54,19 @@ export const ExcelParticipantImporter: React.FC<ExcelParticipantImporterProps> =
           const fullName = String(
             item['Nama Lengkap'] ?? item['full_name'] ?? item['Nama'] ?? ''
           ).trim();
+          const rawGender = String(
+            item['Jenis Kelamin'] ?? item['gender'] ?? item['JK'] ?? ''
+          ).trim();
+          const upperGender = rawGender.toUpperCase();
+          const gender =
+            upperGender === 'L' || upperGender === 'LAKI-LAKI'
+              ? 'Laki-laki'
+              : upperGender === 'P' || upperGender === 'PEREMPUAN'
+                ? 'Perempuan'
+                : rawGender;
+          const room = String(
+            item['Ruang'] ?? item['room'] ?? item['Ruangan'] ?? ''
+          ).trim();
           const className = String(
             item['Kelas / Rombel'] ?? item['class_name'] ?? item['Kelas'] ?? ''
           ).trim();
@@ -65,6 +80,8 @@ export const ExcelParticipantImporter: React.FC<ExcelParticipantImporterProps> =
           return {
             exam_number: examNum,
             full_name: fullName,
+            gender,
+            room,
             class_name: className,
             is_active: isActive,
           };
@@ -192,6 +209,8 @@ export const ExcelParticipantImporter: React.FC<ExcelParticipantImporterProps> =
                   <tr>
                     <th className="px-3 py-2 font-semibold">No. Peserta</th>
                     <th className="px-3 py-2 font-semibold">Nama Lengkap</th>
+                    <th className="px-3 py-2 font-semibold">Jenis Kelamin</th>
+                    <th className="px-3 py-2 font-semibold">Ruang</th>
                     <th className="px-3 py-2 font-semibold">Kelas</th>
                     <th className="px-3 py-2 font-semibold">Status</th>
                   </tr>
@@ -201,6 +220,8 @@ export const ExcelParticipantImporter: React.FC<ExcelParticipantImporterProps> =
                     <tr key={i}>
                       <td className="px-3 py-2 font-mono">{r.exam_number}</td>
                       <td className="px-3 py-2">{r.full_name}</td>
+                      <td className="px-3 py-2">{r.gender || '-'}</td>
+                      <td className="px-3 py-2">{r.room || '-'}</td>
                       <td className="px-3 py-2">{r.class_name}</td>
                       <td className="px-3 py-2">{r.is_active ? 'Aktif' : 'Nonaktif'}</td>
                     </tr>

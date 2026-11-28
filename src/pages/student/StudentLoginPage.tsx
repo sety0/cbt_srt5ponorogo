@@ -255,7 +255,7 @@ export const StudentLoginPage: React.FC = () => {
               </div>
               <div>
                 <p className="text-base font-bold text-slate-500 dark:text-slate-400">
-                  {institution?.exam_event_name || 'Asesmen Berbasis Komputer'} · Tahun Pelajaran{' '}
+                  {institution?.exam_event_name || 'Asesmen Sumatif Akhir Semester Ganjil'} - Tahun Pelajaran{' '}
                   {institution?.academic_year || '2026/2027'}
                 </p>
                 <h1 className="mt-1.5 text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
@@ -315,7 +315,7 @@ export const StudentLoginPage: React.FC = () => {
                   Referensi Uji Coba Cepat Peserta & Proktor
                 </h3>
                 <span className="text-xs text-slate-500 dark:text-slate-400">
-                  Klik nomor peserta untuk mengisi otomatis
+                  Ketikkan No.Peserta untuk Mulai Ujian
                 </span>
               </div>
               <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -323,40 +323,54 @@ export const StudentLoginPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     fullNameSourceRef.current = 'auto';
-                    setExamNumber('2026-SMAIPA-001');
-                    setFullName('Agung Prasetya');
-                    if (exams[0]) {
-                      setSelectedExamId(exams[0].id);
-                      setToken(exams[0].subject_name.includes('Matematika') ? 'MTKIPA2026' : 'FIS2026');
+                    setExamNumber('SRT5-01-D-001');
+                    setFullName('Adila Nisa Azzahra');
+                    const targetExam =
+                      exams.find(
+                        (ex) =>
+                          ex.subject_name.includes('Matematika') && ex.subject_name.includes('4')
+                      ) || exams[0];
+                    if (targetExam) {
+                      setSelectedExamId(targetExam.id);
                     }
+                    setToken('MTKSD4');
                   }}
                   className="text-left rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 px-3.5 py-2.5 hover:border-blue-400 transition-colors"
                 >
                   <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    Agung Prasetya (SMA IPA)
+                    Adila Nisa Azzahra (SD)
                   </div>
                   <div className="mt-1 font-mono text-slate-600 dark:text-slate-300">
-                    No: 2026-SMAIPA-001 · Token: MTKIPA2026
+                    No.Peserta: SRT5-01-D-001 . Token: MTKSD4
                   </div>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     fullNameSourceRef.current = 'auto';
-                    setExamNumber('2026-SMPA-002');
-                    setFullName('Prasetya Agung');
-                    if (exams[1]) {
-                      setSelectedExamId(exams[1].id);
-                      setToken('BIND2026');
+                    setExamNumber('SRT5-03-A-001');
+                    setFullName('Afida Hasanatul Jannah');
+                    const targetExam =
+                      exams.find(
+                        (ex) =>
+                          ex.subject_name.toLowerCase().includes('kimia') &&
+                          ex.subject_name.toLowerCase().includes('sma')
+                      ) ||
+                      exams.find((ex) => ex.subject_name.toLowerCase().includes('kimia')) ||
+                      exams[1] ||
+                      exams[0];
+                    if (targetExam) {
+                      setSelectedExamId(targetExam.id);
                     }
+                    setToken('KIMIPA11');
                   }}
                   className="text-left rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 px-3.5 py-2.5 hover:border-blue-400 transition-colors"
                 >
                   <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    Prasetya Agung (SMP A)
+                    Afida Hasanatul Jannah (SMA IPA)
                   </div>
                   <div className="mt-1 font-mono text-slate-600 dark:text-slate-300">
-                    No: 2026-SMPA-002 · Token: BIND2026
+                    No.Peserta: SRT5-03-A-001 . Token: KIMIPA11
                   </div>
                 </button>
               </div>

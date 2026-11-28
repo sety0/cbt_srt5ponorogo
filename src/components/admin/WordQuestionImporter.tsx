@@ -328,22 +328,26 @@ export const WordQuestionImporter: React.FC<WordQuestionImporterProps> = ({
         });
       }
 
-      setImportProgress(`Menyimpan ${prepared.length} butir soal ke database...`);
-      const res = await apiFetch<{ inserted: number; replaced: boolean }>(
-        '/api/admin/questions/bulk',
-        {
-          method: 'POST',
-          admin: true,
-          body: JSON.stringify({
-            exam_id: examId,
-            replace_existing: replaceExisting,
-            questions: prepared,
-          }),
-        }
-      );
+      setImportProgress(`Menyimpan ${prepared.length} butir soal & menyinkronkan ke Supabase...`);
+      const res = await apiFetch<{
+        inserted: number;
+        replaced: boolean;
+        cloud_synced?: boolean;
+        cloud_message?: string;
+      }>('/api/admin/questions/bulk', {
+        method: 'POST',
+        admin: true,
+        body: JSON.stringify({
+          exam_id: examId,
+          replace_existing: replaceExisting,
+          questions: prepared,
+        }),
+      });
 
       setResultMsg(
-        `Berhasil mengimpor ${res.inserted} butir soal secara kolektif ke paket "${examTitle}".`
+        res.cloud_synced
+          ? `Berhasil mengimpor ${res.inserted} butir soal ke paket "${examTitle}" dan langsung tersinkron ke Supabase.`
+          : `Berhasil mengimpor ${res.inserted} butir soal ke paket "${examTitle}" di penyimpanan lokal${res.cloud_message ? ` (Sinkronisasi Supabase tertunda: ${res.cloud_message})` : ''}.`
       );
       setQuestions([]);
       onImported();
@@ -593,8 +597,9 @@ export const WordQuestionImporter: React.FC<WordQuestionImporterProps> = ({
                     <span className="font-medium">Set Bobot Semua:</span>
                     <input
                       type="number"
-                      min={0.5}
-                      step={0.5}
+                      min={0.01}
+                      max={999.99}
+                      step="any"
                       value={defaultWeight}
                       onChange={(e) => applyDefaultWeightToAll(Number(e.target.value))}
                       className="w-16 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono text-xs"
@@ -673,8 +678,9 @@ export const WordQuestionImporter: React.FC<WordQuestionImporterProps> = ({
                           <span className="text-slate-500">Bobot:</span>
                           <input
                             type="number"
-                            min={0.5}
-                            step={0.5}
+                            min={0.01}
+                            max={999.99}
+                            step="any"
                             value={q.score_weight}
                             onChange={(e) =>
                               updateQuestionField(
@@ -683,7 +689,7 @@ export const WordQuestionImporter: React.FC<WordQuestionImporterProps> = ({
                                 Number(e.target.value) || 1
                               )
                             }
-                            className="w-14 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 font-mono"
+                            className="w-16 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 font-mono"
                           />
                         </label>
 

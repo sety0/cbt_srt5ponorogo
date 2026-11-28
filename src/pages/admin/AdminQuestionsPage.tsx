@@ -1,6 +1,7 @@
-import { CheckCircle2, Edit2, FileUp, Plus, Trash2 } from 'lucide-react';
-import React, { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, Edit2, FileUp, Plus, Scale, Trash2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { QuestionEditorModal } from '../../components/admin/QuestionEditorModal';
+import { QuestionWeightsModal } from '../../components/admin/QuestionWeightsModal';
 import { WordQuestionImporter } from '../../components/admin/WordQuestionImporter';
 import { MathRenderer } from '../../components/cbt/MathRenderer';
 import { apiFetch } from '../../lib/api';
@@ -16,7 +17,17 @@ export const AdminQuestionsPage: React.FC = () => {
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [wordImportOpen, setWordImportOpen] = useState(false);
+  const [weightsModalOpen, setWeightsModalOpen] = useState(false);
   const [editingQuestion, setEditingQuestion] = useState<AdminQuestion | null>(null);
+  const [weightFeedback, setWeightFeedback] = useState<string | null>(null);
+
+  const totalWeight = useMemo(() => {
+    const sum = questions.reduce(
+      (acc, q) => acc + (Number(q.score_weight) > 0 ? Number(q.score_weight) : 1),
+      0
+    );
+    return Math.round(sum * 100) / 100;
+  }, [questions]);
 
   const loadQuestions = useCallback(async (examId: number) => {
     if (!examId) return;
@@ -87,6 +98,16 @@ export const AdminQuestionsPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
+            disabled={!selectedExamId || questions.length === 0}
+            onClick={() => setWeightsModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <Scale className="h-4 w-4" />
+            Atur Bobot Soal
+          </button>
+
+          <button
+            type="button"
             disabled={!selectedExamId}
             onClick={() => setWordImportOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
@@ -110,6 +131,23 @@ export const AdminQuestionsPage: React.FC = () => {
         </div>
       </div>
 
+      {weightFeedback && (
+        <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-3">
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {weightFeedback}
+          </span>
+          <button
+            type="button"
+            onClick={() => setWeightFeedback(null)}
+            className="rounded p-1 hover:bg-emerald-200/50 dark:hover:bg-emerald-900/50"
+            aria-label="Tutup notifikasi"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Exam Selector */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
         <div className="flex items-center gap-3 flex-1">
@@ -118,7 +156,10 @@ export const AdminQuestionsPage: React.FC = () => {
           </label>
           <select
             value={selectedExamId}
-            onChange={(e) => handleExamChange(Number(e.target.value))}
+            onChange={(e) => {
+              setWeightFeedback(null);
+              handleExamChange(Number(e.target.value));
+            }}
             className="w-full max-w-md rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-medium"
           >
             {exams.map((ex) => (
@@ -128,9 +169,16 @@ export const AdminQuestionsPage: React.FC = () => {
             ))}
           </select>
         </div>
-        <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-          Total: {questions.length} butir soal
-        </span>
+        <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+          <span>Total: {questions.length} butir soal</span>
+          <span className="text-slate-300 dark:text-slate-700">|</span>
+          <span>
+            Total Bobot:{' '}
+            <strong className="text-slate-800 dark:text-slate-200">
+              {totalWeight.toFixed(2)} poin
+            </strong>
+          </span>
+        </div>
       </div>
 
       {/* Questions List */}
@@ -185,6 +233,11 @@ export const AdminQuestionsPage: React.FC = () => {
                   <span className="text-slate-400">·</span>
                   <span className="text-slate-600 dark:text-slate-300 font-mono">
                     Bobot: {q.score_weight}
+                    {totalWeight > 0 && (
+                      <span className="text-slate-400 ml-1">
+                        ({(((Number(q.score_weight) > 0 ? Number(q.score_weight) : 1) / totalWeight) * 100).toFixed(1)}%)
+                      </span>
+                    )}
                   </span>
                   <span className="text-slate-400">·</span>
                   <span className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400">
@@ -279,6 +332,22 @@ export const AdminQuestionsPage: React.FC = () => {
         existingCount={questions.length}
         onClose={() => setWordImportOpen(false)}
         onImported={() => void loadQuestions(selectedExamId)}
+      />
+
+      <QuestionWeightsModal
+        open={weightsModalOpen}
+        examId={selectedExamId}
+        examTitle={
+          exams.find((e) => e.id === selectedExamId)
+            ? `${exams.find((e) => e.id === selectedExamId)!.subject_name} — ${exams.find((e) => e.id === selectedExamId)!.title}`
+            : 'Paket Ujian'
+        }
+        questions={questions}
+        onClose={() => setWeightsModalOpen(false)}
+        onSaved={(summaryMessage) => {
+          setWeightFeedback(summaryMessage);
+          void loadQuestions(selectedExamId);
+        }}
       />
     </div>
   );

@@ -159,6 +159,19 @@ export const AdminSupabasePage: React.FC = () => {
       const res = await apiFetch<{
         ok: boolean;
         total_rows: number;
+        pruned_rows?: number;
+        counts?: {
+          exams: number;
+          participants: number;
+          questions: number;
+          exam_results: number;
+        };
+        remote_counts?: {
+          exams: number;
+          participants: number;
+          questions: number;
+          exam_results: number;
+        };
         summary: Array<{ table: string; count: number }>;
         config: SanitizedSupabaseConfig;
       }>('/api/admin/supabase/sync-push', {
@@ -166,10 +179,38 @@ export const AdminSupabasePage: React.FC = () => {
         admin: true,
       });
       setConfig(res.config);
-      setFeedback({
-        type: 'success',
-        text: `Berhasil mengirim ${res.total_rows} baris data lokal ke 7 tabel PostgreSQL Supabase.`,
-      });
+
+      const counts = res.counts;
+      const remote = res.remote_counts;
+      const prunedInfo =
+        res.pruned_rows && res.pruned_rows > 0
+          ? ` (${res.pruned_rows} data lama di Supabase dibersihkan)`
+          : '';
+
+      const mismatch =
+        counts &&
+        remote &&
+        (remote.exams !== counts.exams ||
+          remote.participants !== counts.participants ||
+          remote.questions !== counts.questions ||
+          remote.exam_results !== counts.exam_results);
+
+      if (mismatch && counts && remote) {
+        setFeedback({
+          type: 'error',
+          text: `Push selesai, tetapi jumlah di Supabase berbeda — Lokal: ${counts.exams} paket, ${counts.participants} peserta, ${counts.questions} soal | Supabase: ${remote.exams} paket, ${remote.participants} peserta, ${remote.questions} soal.`,
+        });
+      } else if (counts) {
+        setFeedback({
+          type: 'success',
+          text: `Berhasil mengirim & memverifikasi ke Supabase (${counts.exams} paket ujian, ${counts.participants} peserta, ${counts.questions} soal, ${counts.exam_results} hasil ujian)${prunedInfo}.`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `Berhasil mengirim ${res.total_rows} baris data lokal ke 7 tabel PostgreSQL Supabase${prunedInfo}.`,
+        });
+      }
     } catch (err: any) {
       setFeedback({
         type: 'error',
@@ -186,6 +227,8 @@ export const AdminSupabasePage: React.FC = () => {
     try {
       const res = await apiFetch<{
         ok: boolean;
+        skipped_orphan_questions?: number;
+        pre_flushed?: { flushed_exams: number; flushed_full: boolean };
         pulled: {
           institution_settings: number;
           exams: number;
@@ -194,13 +237,25 @@ export const AdminSupabasePage: React.FC = () => {
           exam_sessions?: number;
           exam_results?: number;
         };
+        config?: SanitizedSupabaseConfig;
       }>('/api/admin/supabase/sync-pull', {
         method: 'POST',
         admin: true,
       });
+      if (res.config) {
+        setConfig(res.config);
+      }
+      const extraNotes: string[] = [];
+      if (res.pre_flushed && (res.pre_flushed.flushed_exams > 0 || res.pre_flushed.flushed_full)) {
+        extraNotes.push('perubahan lokal tertunda diamankan ke Supabase terlebih dahulu');
+      }
+      if (res.skipped_orphan_questions && res.skipped_orphan_questions > 0) {
+        extraNotes.push(`${res.skipped_orphan_questions} soal tanpa paket ujian diabaikan`);
+      }
+      const suffix = extraNotes.length > 0 ? ` [${extraNotes.join('; ')}]` : '';
       setFeedback({
         type: 'success',
-        text: `Berhasil menarik data dari Supabase (${res.pulled.exams} paket ujian, ${res.pulled.participants} peserta, ${res.pulled.questions} soal, ${res.pulled.exam_results ?? 0} hasil ujian).`,
+        text: `Berhasil menarik data dari Supabase (${res.pulled.exams} paket ujian, ${res.pulled.participants} peserta, ${res.pulled.questions} soal, ${res.pulled.exam_results ?? 0} hasil ujian)${suffix}.`,
       });
     } catch (err: any) {
       setFeedback({
