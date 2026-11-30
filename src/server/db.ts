@@ -20,13 +20,96 @@ if (!fs.existsSync(UPLOADS_DIR)) {
 
 export const UPLOAD_DIRECTORY = UPLOADS_DIR;
 
-const db = new Database(path.join(DATA_DIR, 'cbt.db'));
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-db.pragma('synchronous = NORMAL');
-db.pragma('busy_timeout = 5000');
-db.pragma('cache_size = -16000');
-db.pragma('temp_store = MEMORY');
+const DB_PATH = path.join(DATA_DIR, 'cbt.db');
+
+export function safeParseJsonArray<T = any>(raw: unknown, fallback: T[] = []): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? (parsed as T[]) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+interface PreservedSupabaseConfig {
+  supabase_url: string;
+  supabase_anon_key: string;
+  supabase_service_key: string;
+  storage_bucket: string;
+  is_enabled: number;
+}
+
+let preservedSupabaseConfig: PreservedSupabaseConfig | null = null;
+
+function openHealthyDatabase(): Database.Database {
+  const applyPragmas = (conn: Database.Database) => {
+    conn.pragma('journal_mode = WAL');
+    conn.pragma('foreign_keys = ON');
+    conn.pragma('synchronous = NORMAL');
+    conn.pragma('busy_timeout = 5000');
+    conn.pragma('cache_size = -16000');
+    conn.pragma('temp_store = MEMORY');
+  };
+
+  const existed = fs.existsSync(DB_PATH);
+  const conn = new Database(DB_PATH);
+
+  if (existed) {
+    let healthy = false;
+    try {
+      const check = conn.pragma('integrity_check(1)', { simple: true });
+      healthy = check === 'ok';
+    } catch {
+      healthy = false;
+    }
+
+    if (!healthy) {
+      console.warn('[SQLite Self-Heal] Terdeteksi kerusakan indeks/halaman pada cbt.db. Membangun ulang database bersih...');
+      try {
+        const cfg = conn
+          .prepare(
+            'SELECT supabase_url, supabase_anon_key, supabase_service_key, storage_bucket, is_enabled FROM supabase_config WHERE id = 1'
+          )
+          .get() as PreservedSupabaseConfig | undefined;
+        if (cfg && (cfg.supabase_url || cfg.supabase_service_key || cfg.supabase_anon_key)) {
+          preservedSupabaseConfig = cfg;
+        }
+      } catch {
+        // Ignore if supabase_config table itself is unreadable
+      }
+
+      try {
+        conn.close();
+      } catch {
+        // Ignore close error on corrupt DB
+      }
+
+      for (const suffix of ['', '-wal', '-shm']) {
+        const target = `${DB_PATH}${suffix}`;
+        if (fs.existsSync(target)) {
+          try {
+            fs.unlinkSync(target);
+          } catch {
+            // Ignore unlink error
+          }
+        }
+      }
+
+      const freshConn = new Database(DB_PATH);
+      applyPragmas(freshConn);
+      return freshConn;
+    }
+  }
+
+  applyPragmas(conn);
+  return conn;
+}
+
+const db = openHealthyDatabase();
 
 export function initDatabase() {
   db.exec(`
@@ -147,6 +230,23 @@ export function initDatabase() {
   db.prepare(
     `INSERT OR IGNORE INTO supabase_config (id, storage_bucket, last_status) VALUES (1, 'cbt-assets', 'unconfigured')`
   ).run();
+
+  if (preservedSupabaseConfig) {
+    db.prepare(`
+      UPDATE supabase_config
+      SET supabase_url = ?, supabase_anon_key = ?, supabase_service_key = ?,
+          storage_bucket = ?, is_enabled = ?, updated_at = ?
+      WHERE id = 1
+    `).run(
+      preservedSupabaseConfig.supabase_url || '',
+      preservedSupabaseConfig.supabase_anon_key || '',
+      preservedSupabaseConfig.supabase_service_key || '',
+      preservedSupabaseConfig.storage_bucket || 'cbt-assets',
+      preservedSupabaseConfig.is_enabled ? 1 : 0,
+      new Date().toISOString()
+    );
+    preservedSupabaseConfig = null;
+  }
 
   const settingsCount = db.prepare('SELECT COUNT(*) AS count FROM institution_settings').get() as { count: number };
   if (settingsCount.count === 0) {

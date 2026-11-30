@@ -1,4 +1,18 @@
-import { db } from './db.ts';
+import { db, safeParseJsonArray } from './db.ts';
+
+function isValidExamSessionRow(s: any): boolean {
+  if (!s || typeof s !== 'object') return false;
+  const examId = Number(s.exam_id);
+  const participantId = Number(s.participant_id);
+  if (!Number.isInteger(examId) || examId <= 0) return false;
+  if (!Number.isInteger(participantId) || participantId <= 0) return false;
+  if (!['in_progress', 'completed', 'flagged_cheating'].includes(String(s.status || ''))) {
+    return false;
+  }
+  if (typeof s.start_time !== 'string' || Number.isNaN(Date.parse(s.start_time))) return false;
+  if (typeof s.end_time !== 'string' || Number.isNaN(Date.parse(s.end_time))) return false;
+  return true;
+}
 
 export interface SupabaseStoredConfig {
   id: number;
@@ -648,11 +662,13 @@ export async function pushRuntimeSessionsToSupabase(sessionIds: number[]) {
     return { ok: true, total_rows: 0 };
   }
 
-  const sessionRows = queryRowsBySessionIds('exam_sessions', cleanIds).map((s: any) => ({
-    ...s,
-    question_order: JSON.parse(s.question_order || '[]'),
-    violation_logs: JSON.parse(s.violation_logs || '[]'),
-  }));
+  const sessionRows = queryRowsBySessionIds('exam_sessions', cleanIds)
+    .filter(isValidExamSessionRow)
+    .map((s: any) => ({
+      ...s,
+      question_order: safeParseJsonArray<number>(s.question_order, []),
+      violation_logs: safeParseJsonArray(s.violation_logs, []),
+    }));
   const answerRows = queryRowsBySessionIds('student_answers', cleanIds).map((a: any) => ({
     ...a,
     is_doubtful: Boolean(a.is_doubtful),
@@ -850,10 +866,11 @@ export async function pushLocalDataToSupabase(options?: { pruneRemoteDeleted?: b
   const sessionRows = db
     .prepare('SELECT * FROM exam_sessions')
     .all()
+    .filter(isValidExamSessionRow)
     .map((s: any) => ({
       ...s,
-      question_order: JSON.parse(s.question_order || '[]'),
-      violation_logs: JSON.parse(s.violation_logs || '[]'),
+      question_order: safeParseJsonArray<number>(s.question_order, []),
+      violation_logs: safeParseJsonArray(s.violation_logs, []),
     }));
   const answerRows = db
     .prepare('SELECT * FROM student_answers')
@@ -916,6 +933,20 @@ export async function pushLocalDataToSupabase(options?: { pruneRemoteDeleted?: b
 
   let prunedRows = 0;
   if (options?.pruneRemoteDeleted) {
+    if (!startupHydrated && cfg.is_enabled && (sessionRows.length === 0 || resultRows.length === 0)) {
+      const [remoteSessCount, remoteResCount] = await Promise.all([
+        fetchRemoteTableExactCount(cfg.supabase_url, cfg.supabase_service_key, 'exam_sessions'),
+        fetchRemoteTableExactCount(cfg.supabase_url, cfg.supabase_service_key, 'exam_results'),
+      ]);
+      if (
+        (sessionRows.length === 0 && remoteSessCount > 0) ||
+        (resultRows.length === 0 && remoteResCount > 0)
+      ) {
+        throw new Error(
+          'Database lokal belum tersinkron penuh dengan data ujian di Supabase. Jalankan "Tarik dari Supabase" terlebih dahulu sebelum melakukan Push agar hasil ujian siswa di cloud tidak terhapus.'
+        );
+      }
+    }
     prunedRows += await pruneRemoteTableExtraIds(
       cfg.supabase_url,
       cfg.supabase_service_key,
@@ -1283,6 +1314,12 @@ export async function pullMasterDataFromSupabase(options?: { replaceLocalIfHasDa
       if (!examIds.has(Number(s.exam_id)) || !participantIds.has(Number(s.participant_id))) {
         continue;
       }
+      if (typeof s.start_time !== 'string' || typeof s.end_time !== 'string') {
+        continue;
+      }
+      const safeStatus = ['in_progress', 'completed', 'flagged_cheating'].includes(String(s.status || ''))
+        ? s.status
+        : 'in_progress';
       db.prepare(
         'DELETE FROM exam_sessions WHERE id = ? AND (exam_id != ? OR participant_id != ?)'
       ).run(s.id, s.exam_id, s.participant_id);
@@ -1303,16 +1340,12 @@ export async function pullMasterDataFromSupabase(options?: { replaceLocalIfHasDa
         s.id,
         s.exam_id,
         s.participant_id,
-        typeof s.question_order === 'string'
-          ? s.question_order
-          : JSON.stringify(s.question_order || []),
+        JSON.stringify(safeParseJsonArray<number>(s.question_order, [])),
         s.start_time,
         s.end_time,
-        s.status || 'in_progress',
+        safeStatus,
         s.violations_count ?? 0,
-        typeof s.violation_logs === 'string'
-          ? s.violation_logs
-          : JSON.stringify(s.violation_logs || []),
+        JSON.stringify(safeParseJsonArray(s.violation_logs, [])),
         s.last_synced_at || new Date().toISOString()
       );
     }
@@ -1646,15 +1679,13 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
 
           const existing = localByPair.get(pairKey);
           const remoteSyncedMs = parseIsoMs(rs.last_synced_at);
-          const qOrderStr =
-            typeof rs.question_order === 'string'
-              ? rs.question_order
-              : JSON.stringify(rs.question_order || []);
-          const vLogsStr =
-            typeof rs.violation_logs === 'string'
-              ? rs.violation_logs
-              : JSON.stringify(rs.violation_logs || []);
-          const remoteStatus = rs.status || 'in_progress';
+          const qOrderStr = JSON.stringify(safeParseJsonArray<number>(rs.question_order, []));
+          const vLogsStr = JSON.stringify(safeParseJsonArray(rs.violation_logs, []));
+          const remoteStatus = ['in_progress', 'completed', 'flagged_cheating'].includes(
+            String(rs.status || '')
+          )
+            ? rs.status
+            : 'in_progress';
           const remoteViolations = Number(rs.violations_count ?? 0);
 
           if (!existing) {

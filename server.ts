@@ -5,7 +5,13 @@ import fs from 'fs';
 import path from 'path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
-import { db, gradeExamSession, initDatabase, UPLOAD_DIRECTORY } from './src/server/db.ts';
+import {
+  db,
+  gradeExamSession,
+  initDatabase,
+  safeParseJsonArray,
+  UPLOAD_DIRECTORY,
+} from './src/server/db.ts';
 import { POSTGRES_SCHEMA_BLUEPRINT } from './src/server/postgresBlueprint.ts';
 import {
   checkRemoteSessionExists,
@@ -336,7 +342,7 @@ app.post('/api/student/login', async (req, res) => {
   });
 
   // Order questions by session.question_order (NEVER exposing correct_answer)
-  const orderIds: number[] = JSON.parse(session.question_order || '[]');
+  const orderIds: number[] = safeParseJsonArray<number>(session.question_order, []);
   const qMap = new Map<number, any>(rawQuestions.map((q) => [q.id, q]));
   const orderedQuestions = orderIds
     .map((id) => qMap.get(id))
@@ -379,7 +385,7 @@ app.post('/api/student/login', async (req, res) => {
     session: {
       ...session,
       question_order: orderIds,
-      violation_logs: JSON.parse(session.violation_logs || '[]'),
+      violation_logs: safeParseJsonArray(session.violation_logs, []),
     },
     questions: orderedQuestions,
     answers: savedAnswers,
@@ -522,7 +528,10 @@ app.post('/api/student/violation', (req, res) => {
   }
 
   const now = new Date().toISOString();
-  const logs = JSON.parse(session.violation_logs || '[]');
+  const logs = safeParseJsonArray<{ timestamp: string; reason: string; duration_seconds?: number }>(
+    session.violation_logs,
+    []
+  );
   logs.push({ timestamp: now, reason, duration_seconds });
   const newCount = Number(session.violations_count) + 1;
 
@@ -1512,7 +1521,7 @@ app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
       .all()
       .map((r: any) => ({
         ...r,
-        violation_logs: JSON.parse(r.violation_logs || '[]'),
+        violation_logs: safeParseJsonArray(r.violation_logs, []),
       }));
 
     const summary = {
@@ -1590,7 +1599,7 @@ app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
       exam_title: exam.title,
       subject_name: exam.subject_name,
       total_questions: totalQuestions,
-      violation_logs: JSON.parse(r.violation_logs || '[]'),
+      violation_logs: safeParseJsonArray(r.violation_logs, []),
     }));
 
   const summary = {
