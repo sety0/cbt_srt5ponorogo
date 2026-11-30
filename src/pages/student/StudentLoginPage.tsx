@@ -26,6 +26,7 @@ interface BootstrapResponse {
 export const StudentLoginPage: React.FC = () => {
   const navigate = useNavigate();
   const initExamSession = useExamStore((s) => s.initExamSession);
+  const clearExamSession = useExamStore((s) => s.clearExamSession);
   const activeSession = useExamStore((s) => s.session);
   const activeExam = useExamStore((s) => s.exam);
   const activeParticipant = useExamStore((s) => s.participant);
@@ -49,6 +50,26 @@ export const StudentLoginPage: React.FC = () => {
     title: string;
     message: string;
   }>({ open: false, title: '', message: '' });
+
+  useEffect(() => {
+    if (!activeSession?.id) return;
+    let cancelled = false;
+    apiFetch<{ exists: boolean; status?: string }>(
+      `/api/student/session-status/${activeSession.id}`
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.exists || res.status !== 'in_progress') {
+          clearExamSession();
+        }
+      })
+      .catch(() => {
+        // Ignore offline check; server validates on login/sync
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession?.id, clearExamSession]);
 
   useEffect(() => {
     let mounted = true;

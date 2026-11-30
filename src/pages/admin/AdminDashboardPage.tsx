@@ -7,8 +7,9 @@ import {
   ShieldAlert,
   Users,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useMonitoringSocket } from '../../hooks/useMonitoringSocket';
 import { apiFetch } from '../../lib/api';
 import type { InstitutionSettings, SessionStatus } from '../../types/cbt';
 
@@ -38,13 +39,37 @@ interface DashboardData {
 export const AdminDashboardPage: React.FC = () => {
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
+  const refreshTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
+  const loadDashboard = useCallback(() => {
     apiFetch<DashboardData>('/api/admin/dashboard', { admin: true })
       .then(setData)
       .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    loadDashboard();
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, [loadDashboard]);
+
+  useMonitoringSocket({
+    enabled: true,
+    onEvent: () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+      refreshTimerRef.current = window.setTimeout(() => {
+        refreshTimerRef.current = null;
+        loadDashboard();
+      }, 250);
+    },
+    onReconnect: loadDashboard,
+  });
 
   if (loading || !data) {
     return (

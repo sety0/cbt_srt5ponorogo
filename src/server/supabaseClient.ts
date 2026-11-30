@@ -1447,6 +1447,432 @@ export async function hydrateFromSupabaseOnStartup(): Promise<void> {
   }
 }
 
+const recentlyResetSessionKeys = new Map<string, number>();
+let runtimePullLastAt = 0;
+let runtimePullInFlight: Promise<{ changed: boolean; changedExamIds: number[] }> | null = null;
+
+export function markSessionRecentlyReset(examId: number, participantId: number): void {
+  const key = `${examId}:${participantId}`;
+  recentlyResetSessionKeys.set(key, Date.now() + 20_000);
+}
+
+export async function checkRemoteSessionExists(
+  examId: number,
+  participantId: number
+): Promise<'exists' | 'missing' | 'unknown'> {
+  const cfg = getEffectiveSupabaseConfig();
+  if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
+    return 'unknown';
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${cfg.supabase_url}/rest/v1/exam_sessions?exam_id=eq.${examId}&participant_id=eq.${participantId}&select=id,status&limit=1`,
+      {
+        headers: {
+          apikey: cfg.supabase_service_key,
+          Authorization: `Bearer ${cfg.supabase_service_key}`,
+        },
+      },
+      5000
+    );
+    if (!res.ok) return 'unknown';
+    const rows = (await res.json()) as Array<{ id: number; status: string }>;
+    return rows.length > 0 ? 'exists' : 'missing';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function parseIsoMs(value: unknown): number {
+  if (typeof value !== 'string' || !value) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export async function pullRuntimeUpdatesFromSupabase(options?: {
+  minIntervalMs?: number;
+}): Promise<{ changed: boolean; changedExamIds: number[] }> {
+  const cfg = getEffectiveSupabaseConfig();
+  if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
+    return { changed: false, changedExamIds: [] };
+  }
+
+  const minIntervalMs = options?.minIntervalMs ?? 2500;
+  if (runtimePullInFlight) {
+    return runtimePullInFlight;
+  }
+  if (Date.now() - runtimePullLastAt < minIntervalMs) {
+    return { changed: false, changedExamIds: [] };
+  }
+
+  runtimePullInFlight = (async () => {
+    try {
+      const headers = {
+        apikey: cfg.supabase_service_key,
+        Authorization: `Bearer ${cfg.supabase_service_key}`,
+      };
+
+      const fetchAllPaged = async (table: string) => {
+        const out: any[] = [];
+        const pageSize = 1000;
+        let lastId: number | null = null;
+        while (true) {
+          const filter = lastId !== null ? `&id=gt.${lastId}` : '';
+          const url = `${cfg.supabase_url}/rest/v1/${table}?select=*${filter}&order=id.asc&limit=${pageSize}`;
+          const res = await fetchWithTimeout(url, { headers }, 8000);
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status} on ${table}`);
+          }
+          const rows = (await res.json()) as any[];
+          if (rows.length === 0) break;
+          for (const row of rows) {
+            out.push(row);
+            const rid = Number(row.id);
+            if (Number.isFinite(rid)) {
+              lastId = lastId === null ? rid : Math.max(lastId, rid);
+            }
+          }
+          if (rows.length < pageSize) break;
+        }
+        return out;
+      };
+
+      const [remoteSessions, remoteAnswers, remoteResults] = await Promise.all([
+        fetchAllPaged('exam_sessions'),
+        fetchAllPaged('student_answers'),
+        fetchAllPaged('exam_results'),
+      ]);
+
+      const nowMs = Date.now();
+      for (const [k, exp] of recentlyResetSessionKeys.entries()) {
+        if (exp <= nowMs) recentlyResetSessionKeys.delete(k);
+      }
+
+      const localExamIds = new Set(
+        (db.prepare('SELECT id FROM exams').all() as Array<{ id: number }>).map((r) => r.id)
+      );
+      const localParticipantIds = new Set(
+        (db.prepare('SELECT id FROM participants').all() as Array<{ id: number }>).map((r) => r.id)
+      );
+
+      const needExams = remoteSessions.some((s) => !localExamIds.has(Number(s.exam_id)));
+      const needParticipants = remoteSessions.some(
+        (s) => !localParticipantIds.has(Number(s.participant_id))
+      );
+
+      let missingExams: any[] = [];
+      let missingParticipants: any[] = [];
+      if (needExams) {
+        missingExams = await fetchAllPaged('exams');
+      }
+      if (needParticipants) {
+        missingParticipants = await fetchAllPaged('participants');
+      }
+
+      const changedExamIds = new Set<number>();
+
+      const mergeTx = db.transaction(() => {
+        for (const ex of missingExams) {
+          if (localExamIds.has(Number(ex.id))) continue;
+          db.prepare(`
+            INSERT INTO exams (id, title, subject_name, exam_token, duration_minutes, kkm, status, is_active, randomize_questions, show_result_to_student, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+          `).run(
+            ex.id,
+            ex.title,
+            ex.subject_name,
+            ex.exam_token || '',
+            ex.duration_minutes,
+            ex.kkm,
+            ex.status || (ex.is_active ? 'Aktif' : 'Draft'),
+            ex.is_active ? 1 : 0,
+            ex.randomize_questions ? 1 : 0,
+            ex.show_result_to_student ? 1 : 0,
+            ex.created_at || new Date().toISOString()
+          );
+          localExamIds.add(Number(ex.id));
+        }
+
+        for (const p of missingParticipants) {
+          if (localParticipantIds.has(Number(p.id))) continue;
+          db.prepare(`
+            INSERT INTO participants (id, exam_number, full_name, gender, room, class_name, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(exam_number) DO NOTHING
+          `).run(
+            p.id,
+            p.exam_number,
+            p.full_name,
+            p.gender || '',
+            p.room || '',
+            p.class_name,
+            p.is_active ? 1 : 0,
+            p.created_at || new Date().toISOString()
+          );
+          localParticipantIds.add(Number(p.id));
+        }
+
+        const localSessions = db
+          .prepare('SELECT id, exam_id, participant_id, status, violations_count, last_synced_at FROM exam_sessions')
+          .all() as Array<{
+            id: number;
+            exam_id: number;
+            participant_id: number;
+            status: string;
+            violations_count: number;
+            last_synced_at: string;
+          }>;
+
+        const localByPair = new Map<string, (typeof localSessions)[number]>();
+        for (const ls of localSessions) {
+          localByPair.set(`${ls.exam_id}:${ls.participant_id}`, ls);
+        }
+
+        const remoteSessionIdToLocalId = new Map<number, number>();
+        const remoteSessionPairs = new Set<string>();
+
+        for (const rs of remoteSessions) {
+          const examId = Number(rs.exam_id);
+          const participantId = Number(rs.participant_id);
+          const pairKey = `${examId}:${participantId}`;
+          remoteSessionPairs.add(pairKey);
+          if (!localExamIds.has(examId) || !localParticipantIds.has(participantId)) {
+            continue;
+          }
+          if (recentlyResetSessionKeys.has(pairKey)) {
+            continue;
+          }
+
+          const existing = localByPair.get(pairKey);
+          const remoteSyncedMs = parseIsoMs(rs.last_synced_at);
+          const qOrderStr =
+            typeof rs.question_order === 'string'
+              ? rs.question_order
+              : JSON.stringify(rs.question_order || []);
+          const vLogsStr =
+            typeof rs.violation_logs === 'string'
+              ? rs.violation_logs
+              : JSON.stringify(rs.violation_logs || []);
+          const remoteStatus = rs.status || 'in_progress';
+          const remoteViolations = Number(rs.violations_count ?? 0);
+
+          if (!existing) {
+            const insertRes = db
+              .prepare(`
+                INSERT INTO exam_sessions (
+                  exam_id, participant_id, question_order, start_time, end_time,
+                  status, violations_count, violation_logs, last_synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `)
+              .run(
+                examId,
+                participantId,
+                qOrderStr,
+                rs.start_time,
+                rs.end_time,
+                remoteStatus,
+                remoteViolations,
+                vLogsStr,
+                rs.last_synced_at || new Date().toISOString()
+              );
+            const newLocalId = Number(insertRes.lastInsertRowid);
+            remoteSessionIdToLocalId.set(Number(rs.id), newLocalId);
+            changedExamIds.add(examId);
+          } else {
+            remoteSessionIdToLocalId.set(Number(rs.id), existing.id);
+            if (dirtyRuntimeSessionIds.has(existing.id)) {
+              continue;
+            }
+            const localSyncedMs = parseIsoMs(existing.last_synced_at);
+            const statusEscalated =
+              existing.status === 'in_progress' &&
+              (remoteStatus === 'completed' || remoteStatus === 'flagged_cheating');
+            if (
+              remoteSyncedMs > localSyncedMs ||
+              statusEscalated ||
+              remoteViolations > Number(existing.violations_count)
+            ) {
+              db.prepare(`
+                UPDATE exam_sessions
+                SET question_order = ?, start_time = ?, end_time = ?,
+                    status = ?, violations_count = ?, violation_logs = ?, last_synced_at = ?
+                WHERE id = ?
+              `).run(
+                qOrderStr,
+                rs.start_time,
+                rs.end_time,
+                remoteStatus,
+                Math.max(remoteViolations, Number(existing.violations_count)),
+                vLogsStr,
+                rs.last_synced_at || existing.last_synced_at,
+                existing.id
+              );
+              changedExamIds.add(examId);
+            }
+          }
+        }
+
+        // Remove stale local sessions that were reset/deleted in Supabase
+        for (const ls of localSessions) {
+          const pairKey = `${ls.exam_id}:${ls.participant_id}`;
+          if (remoteSessionPairs.has(pairKey)) continue;
+          if (dirtyRuntimeSessionIds.has(ls.id)) continue;
+          const localSyncedMs = parseIsoMs(ls.last_synced_at);
+          if (localSyncedMs > 0 && nowMs - localSyncedMs < 10_000) {
+            continue;
+          }
+          db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(ls.id);
+          db.prepare('DELETE FROM student_answers WHERE session_id = ?').run(ls.id);
+          db.prepare('DELETE FROM exam_sessions WHERE id = ?').run(ls.id);
+          changedExamIds.add(ls.exam_id);
+        }
+
+        const localQuestionIds = new Set(
+          (db.prepare('SELECT id FROM questions').all() as Array<{ id: number }>).map((r) => r.id)
+        );
+        const localAnswersMap = new Map<string, { selected_option: string | null; is_doubtful: number; updated_ms: number }>();
+        const existingAnsRows = db
+          .prepare('SELECT session_id, question_id, selected_option, is_doubtful, updated_at FROM student_answers')
+          .all() as Array<{
+            session_id: number;
+            question_id: number;
+            selected_option: string | null;
+            is_doubtful: number;
+            updated_at: string;
+          }>;
+        for (const row of existingAnsRows) {
+          localAnswersMap.set(`${row.session_id}:${row.question_id}`, {
+            selected_option: row.selected_option,
+            is_doubtful: Number(row.is_doubtful),
+            updated_ms: parseIsoMs(row.updated_at),
+          });
+        }
+
+        const sessionExamMap = new Map<number, number>(
+          (
+            db.prepare('SELECT id, exam_id FROM exam_sessions').all() as Array<{
+              id: number;
+              exam_id: number;
+            }>
+          ).map((r) => [r.id, r.exam_id])
+        );
+
+        const upsertAnswerStmt = db.prepare(`
+          INSERT INTO student_answers (session_id, question_id, selected_option, is_doubtful, updated_at)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(session_id, question_id) DO UPDATE SET
+            selected_option = excluded.selected_option,
+            is_doubtful = excluded.is_doubtful,
+            updated_at = excluded.updated_at
+        `);
+
+        for (const ra of remoteAnswers) {
+          const localSessionId = remoteSessionIdToLocalId.get(Number(ra.session_id));
+          const qId = Number(ra.question_id);
+          if (!localSessionId || !localQuestionIds.has(qId)) continue;
+          if (dirtyRuntimeSessionIds.has(localSessionId)) continue;
+
+          const ansKey = `${localSessionId}:${qId}`;
+          const existingAns = localAnswersMap.get(ansKey);
+          const remoteUpdatedMs = parseIsoMs(ra.updated_at);
+          const remoteOpt = ra.selected_option || null;
+          const remoteDoubt = ra.is_doubtful ? 1 : 0;
+
+          if (
+            !existingAns ||
+            remoteUpdatedMs > existingAns.updated_ms ||
+            (remoteUpdatedMs === existingAns.updated_ms &&
+              (existingAns.selected_option !== remoteOpt || existingAns.is_doubtful !== remoteDoubt))
+          ) {
+            upsertAnswerStmt.run(
+              localSessionId,
+              qId,
+              remoteOpt,
+              remoteDoubt,
+              ra.updated_at || new Date().toISOString()
+            );
+            const exId = sessionExamMap.get(localSessionId);
+            if (exId) changedExamIds.add(exId);
+          }
+        }
+
+        const localResultPairs = new Map<string, { final_score: number; completed_ms: number }>();
+        for (const lr of db
+          .prepare('SELECT exam_id, participant_id, final_score, completed_at FROM exam_results')
+          .all() as Array<{
+          exam_id: number;
+          participant_id: number;
+          final_score: number;
+          completed_at: string;
+        }>) {
+          localResultPairs.set(`${lr.exam_id}:${lr.participant_id}`, {
+            final_score: Number(lr.final_score),
+            completed_ms: parseIsoMs(lr.completed_at),
+          });
+        }
+
+        const upsertResultStmt = db.prepare(`
+          INSERT INTO exam_results (
+            exam_id, participant_id, session_id,
+            total_correct, total_wrong, total_empty, final_score, passing_status, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(exam_id, participant_id) DO UPDATE SET
+            session_id = excluded.session_id,
+            total_correct = excluded.total_correct,
+            total_wrong = excluded.total_wrong,
+            total_empty = excluded.total_empty,
+            final_score = excluded.final_score,
+            passing_status = excluded.passing_status,
+            completed_at = excluded.completed_at
+        `);
+
+        for (const rr of remoteResults) {
+          const examId = Number(rr.exam_id);
+          const participantId = Number(rr.participant_id);
+          const pairKey = `${examId}:${participantId}`;
+          if (recentlyResetSessionKeys.has(pairKey)) continue;
+          if (!localExamIds.has(examId) || !localParticipantIds.has(participantId)) continue;
+
+          const localSessionId = remoteSessionIdToLocalId.get(Number(rr.session_id));
+          if (!localSessionId) continue;
+
+          const existingRes = localResultPairs.get(pairKey);
+          const remoteCompMs = parseIsoMs(rr.completed_at);
+          if (!existingRes || remoteCompMs > existingRes.completed_ms) {
+            upsertResultStmt.run(
+              examId,
+              participantId,
+              localSessionId,
+              rr.total_correct ?? 0,
+              rr.total_wrong ?? 0,
+              rr.total_empty ?? 0,
+              rr.final_score ?? 0,
+              rr.passing_status || 'BELUM LULUS',
+              rr.completed_at || new Date().toISOString()
+            );
+            changedExamIds.add(examId);
+          }
+        }
+      });
+
+      mergeTx();
+      runtimePullLastAt = Date.now();
+      return {
+        changed: changedExamIds.size > 0,
+        changedExamIds: Array.from(changedExamIds),
+      };
+    } catch {
+      runtimePullLastAt = Date.now();
+      return { changed: false, changedExamIds: [] };
+    } finally {
+      runtimePullInFlight = null;
+    }
+  })();
+
+  return runtimePullInFlight;
+}
+
 export async function syncExamPackageToSupabaseNow(
   examId: number,
   options?: { replaceExistingQuestions?: boolean }

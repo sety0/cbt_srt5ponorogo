@@ -3,15 +3,19 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { db, gradeExamSession, initDatabase, UPLOAD_DIRECTORY } from './src/server/db.ts';
 import { POSTGRES_SCHEMA_BLUEPRINT } from './src/server/postgresBlueprint.ts';
 import {
+  checkRemoteSessionExists,
   deleteSupabaseRows,
   flushPendingLocalChangesBeforePull,
   getSanitizedSupabaseConfig,
   hydrateFromSupabaseOnStartup,
+  markSessionRecentlyReset,
   pullMasterDataFromSupabase,
+  pullRuntimeUpdatesFromSupabase,
   pushLocalDataToSupabase,
   resetSupabaseAutoSyncBackoff,
   syncExamPackageToSupabaseNow,
@@ -58,7 +62,9 @@ function verifyAdminToken(token: string): boolean {
     .createHmac('sha256', ADMIN_SECRET)
     .update(payload)
     .digest('base64url');
-  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
     return false;
   }
   try {
@@ -66,6 +72,25 @@ function verifyAdminToken(token: string): boolean {
     return parsed.role === 'admin' && typeof parsed.exp === 'number' && parsed.exp > Date.now();
   } catch {
     return false;
+  }
+}
+
+const monitoringWsClients = new Set<WebSocket>();
+
+function broadcastMonitoringEvent(event: {
+  type: 'session_updated' | 'violation' | 'submitted' | 'reset';
+  examId?: number;
+  sessionId?: number;
+}) {
+  if (monitoringWsClients.size === 0) return;
+  const payload = JSON.stringify({
+    ...event,
+    timestamp: new Date().toISOString(),
+  });
+  for (const client of monitoringWsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
   }
 }
 
@@ -157,7 +182,7 @@ const studentLoginSchema = z.object({
   token: z.string().trim().optional().default(''),
 });
 
-app.post('/api/student/login', (req, res) => {
+app.post('/api/student/login', async (req, res) => {
   const parsed = studentLoginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data login tidak valid' });
@@ -250,6 +275,27 @@ app.post('/api/student/login', (req, res) => {
     .prepare('SELECT * FROM exam_sessions WHERE exam_id = ? AND participant_id = ?')
     .get(exam_id, participant.id) as any;
 
+  if (session) {
+    const syncedMs = Date.parse(session.last_synced_at || '');
+    const isOlderThanAutoPushWindow = !Number.isFinite(syncedMs) || Date.now() - syncedMs > 10_000;
+    if (
+      session.status === 'completed' ||
+      session.status === 'flagged_cheating' ||
+      isOlderThanAutoPushWindow
+    ) {
+      const remoteStatus = await checkRemoteSessionExists(exam_id, participant.id);
+      if (remoteStatus === 'missing') {
+        const cleanStaleTx = db.transaction(() => {
+          db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(session.id);
+          db.prepare('DELETE FROM student_answers WHERE session_id = ?').run(session.id);
+          db.prepare('DELETE FROM exam_sessions WHERE id = ?').run(session.id);
+        });
+        cleanStaleTx();
+        session = null;
+      }
+    }
+  }
+
   if (session && (session.status === 'completed' || session.status === 'flagged_cheating')) {
     res.status(409).json({
       code: 'ALREADY_COMPLETED',
@@ -283,6 +329,11 @@ app.post('/api/student/login', (req, res) => {
       .get(Number(insertRes.lastInsertRowid));
     triggerAutoPushToSupabase({ scope: 'runtime', sessionId: Number(session.id) });
   }
+  broadcastMonitoringEvent({
+    type: 'session_updated',
+    examId: exam_id,
+    sessionId: Number(session.id),
+  });
 
   // Order questions by session.question_order (NEVER exposing correct_answer)
   const orderIds: number[] = JSON.parse(session.question_order || '[]');
@@ -335,6 +386,38 @@ app.post('/api/student/login', (req, res) => {
   });
 });
 
+app.get('/api/student/session-status/:sessionId', async (req, res) => {
+  const sessionId = Number(req.params.sessionId);
+  if (!Number.isInteger(sessionId) || sessionId <= 0) {
+    res.json({ exists: false });
+    return;
+  }
+  const session = db
+    .prepare('SELECT id, exam_id, participant_id, status, last_synced_at FROM exam_sessions WHERE id = ?')
+    .get(sessionId) as
+    | { id: number; exam_id: number; participant_id: number; status: string; last_synced_at: string }
+    | undefined;
+  if (!session) {
+    res.json({ exists: false });
+    return;
+  }
+  const syncedMs = Date.parse(session.last_synced_at || '');
+  if (!Number.isFinite(syncedMs) || Date.now() - syncedMs > 10_000) {
+    const remoteState = await checkRemoteSessionExists(session.exam_id, session.participant_id);
+    if (remoteState === 'missing') {
+      const cleanTx = db.transaction(() => {
+        db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(session.id);
+        db.prepare('DELETE FROM student_answers WHERE session_id = ?').run(session.id);
+        db.prepare('DELETE FROM exam_sessions WHERE id = ?').run(session.id);
+      });
+      cleanTx();
+      res.json({ exists: false });
+      return;
+    }
+  }
+  res.json({ exists: true, status: session.status });
+});
+
 const syncSchema = z.object({
   session_id: z.number().int().positive(),
   answers: z.array(
@@ -354,7 +437,7 @@ app.post('/api/student/sync', (req, res) => {
   }
 
   const { session_id, answers } = parsed.data;
-  const session = db.prepare('SELECT id, status, end_time FROM exam_sessions WHERE id = ?').get(session_id) as any;
+  const session = db.prepare('SELECT id, exam_id, status, end_time FROM exam_sessions WHERE id = ?').get(session_id) as any;
   if (!session) {
     res.status(404).json({ code: 'SESSION_RESET', error: 'Sesi ujian telah direset oleh Proktor.' });
     return;
@@ -388,6 +471,11 @@ app.post('/api/student/sync', (req, res) => {
 
   syncTx();
   triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id });
+  broadcastMonitoringEvent({
+    type: 'session_updated',
+    examId: Number(session.exam_id),
+    sessionId: session_id,
+  });
   res.json({ ok: true, synced_at: now, server_now: now, session_status: session.status });
 });
 
@@ -462,6 +550,11 @@ app.post('/api/student/violation', (req, res) => {
   if (newCount >= 3) {
     const result = gradeExamSession(session_id, 'flagged_cheating');
     triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id, urgent: true });
+    broadcastMonitoringEvent({
+      type: 'submitted',
+      examId: Number(session.exam_id),
+      sessionId: session_id,
+    });
     res.json({
       violations_count: newCount,
       max_violations: 3,
@@ -472,6 +565,11 @@ app.post('/api/student/violation', (req, res) => {
   }
 
   triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id });
+  broadcastMonitoringEvent({
+    type: 'violation',
+    examId: Number(session.exam_id),
+    sessionId: session_id,
+  });
   res.json({
     violations_count: newCount,
     max_violations: 3,
@@ -529,6 +627,11 @@ app.post('/api/student/submit', (req, res) => {
     session.status === 'flagged_cheating' ? 'flagged_cheating' : 'completed'
   );
   triggerAutoPushToSupabase({ scope: 'runtime', sessionId: session_id, urgent: true });
+  broadcastMonitoringEvent({
+    type: 'submitted',
+    examId: Number(session.exam_id),
+    sessionId: session_id,
+  });
 
   res.json({ ok: true, result });
 });
@@ -644,7 +747,8 @@ app.post('/api/admin/login', (req, res) => {
   res.json({ token, admin: { name: 'Administrator CBT', email, role: 'Administrator' } });
 });
 
-app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
+app.get('/api/admin/dashboard', requireAdmin, async (_req, res) => {
+  await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
   const institution = db.prepare('SELECT * FROM institution_settings LIMIT 1').get();
   const totalParticipants = (
     db.prepare('SELECT COUNT(*) AS count FROM participants WHERE is_active = 1').get() as any
@@ -1330,7 +1434,108 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
 });
 
 // Live Monitoring & Session Reset
-app.get('/api/admin/monitoring', requireAdmin, (req, res) => {
+app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
+  await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 2000 }).catch(() => {});
+
+  const rawExamParam = String(req.query.exam_id || 'ACTIVE').trim().toUpperCase();
+  const isAllActiveMode = rawExamParam === 'ACTIVE' || rawExamParam === 'ALL';
+
+  const summaryRows = db
+    .prepare(`
+      SELECT
+        exam_id,
+        SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress,
+        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+        SUM(CASE WHEN status = 'flagged_cheating' THEN 1 ELSE 0 END) AS flagged_cheating
+      FROM exam_sessions
+      GROUP BY exam_id
+    `)
+    .all() as Array<{
+    exam_id: number;
+    in_progress: number;
+    completed: number;
+    flagged_cheating: number;
+  }>;
+
+  const examSummaries: Record<
+    number,
+    { in_progress: number; completed: number; flagged_cheating: number }
+  > = {};
+  for (const s of summaryRows) {
+    examSummaries[s.exam_id] = {
+      in_progress: Number(s.in_progress || 0),
+      completed: Number(s.completed || 0),
+      flagged_cheating: Number(s.flagged_cheating || 0),
+    };
+  }
+
+  if (isAllActiveMode) {
+    const totalRegistered = (
+      db.prepare('SELECT COUNT(*) AS count FROM participants WHERE is_active = 1').get() as any
+    ).count;
+
+    const rows = db
+      .prepare(`
+        SELECT
+          es.id AS session_id,
+          p.id AS participant_id,
+          p.exam_number,
+          p.full_name,
+          p.class_name,
+          e.id AS exam_id,
+          e.title AS exam_title,
+          e.subject_name,
+          es.status,
+          COALESCE(es.violations_count, 0) AS violations_count,
+          COALESCE(es.violation_logs, '[]') AS violation_logs,
+          es.start_time,
+          es.last_synced_at,
+          (SELECT COUNT(*) FROM student_answers sa WHERE sa.session_id = es.id AND sa.selected_option IS NOT NULL) AS answered_count,
+          (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.id) AS total_questions,
+          er.final_score,
+          er.passing_status
+        FROM exam_sessions es
+        JOIN participants p ON p.id = es.participant_id
+        JOIN exams e ON e.id = es.exam_id
+        LEFT JOIN exam_results er ON er.session_id = es.id
+        ORDER BY
+          CASE es.status
+            WHEN 'flagged_cheating' THEN 0
+            WHEN 'in_progress' THEN 1
+            WHEN 'completed' THEN 2
+            ELSE 3
+          END,
+          es.last_synced_at DESC,
+          p.class_name ASC,
+          p.exam_number ASC
+      `)
+      .all()
+      .map((r: any) => ({
+        ...r,
+        violation_logs: JSON.parse(r.violation_logs || '[]'),
+      }));
+
+    const summary = {
+      total_registered: totalRegistered,
+      in_progress: rows.filter((r) => r.status === 'in_progress').length,
+      completed: rows.filter((r) => r.status === 'completed').length,
+      flagged_cheating: rows.filter((r) => r.status === 'flagged_cheating').length,
+      not_started: Math.max(0, totalRegistered - rows.length),
+    };
+
+    res.json({
+      exam: {
+        id: 0,
+        title: 'Semua Sesi Aktif & Selesai',
+        subject_name: 'Semua Paket Ujian',
+      },
+      summary,
+      exam_summaries: examSummaries,
+      rows,
+    });
+    return;
+  }
+
   const examId = Number(req.query.exam_id);
   if (!Number.isInteger(examId) || examId <= 0) {
     res.status(400).json({ error: 'exam_id wajib dipilih' });
@@ -1374,6 +1579,7 @@ app.get('/api/admin/monitoring', requireAdmin, (req, res) => {
           WHEN 'completed' THEN 2
           ELSE 3
         END,
+        es.last_synced_at DESC,
         p.class_name ASC,
         p.exam_number ASC
     `)
@@ -1395,41 +1601,64 @@ app.get('/api/admin/monitoring', requireAdmin, (req, res) => {
     not_started: rows.filter((r) => r.status === 'not_started').length,
   };
 
-  res.json({ exam, summary, rows });
+  res.json({ exam, summary, exam_summaries: examSummaries, rows });
 });
 
-app.post('/api/admin/sessions/:sessionId/reset', requireAdmin, (req, res) => {
+app.post('/api/admin/sessions/:sessionId/reset', requireAdmin, async (req, res) => {
   const sessionId = Number(req.params.sessionId);
-  const session = db.prepare('SELECT id FROM exam_sessions WHERE id = ?').get(sessionId);
+  const session = db
+    .prepare('SELECT id, exam_id, participant_id FROM exam_sessions WHERE id = ?')
+    .get(sessionId) as { id: number; exam_id: number; participant_id: number } | undefined;
   if (!session) {
     res.status(404).json({ error: 'Sesi tidak ditemukan' });
     return;
   }
 
+  markSessionRecentlyReset(session.exam_id, session.participant_id);
   const resetTx = db.transaction(() => {
     db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM student_answers WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM exam_sessions WHERE id = ?').run(sessionId);
   });
   resetTx();
-  void deleteSupabaseRows('exam_sessions', `id=eq.${sessionId}`);
+  await deleteSupabaseRows(
+    'exam_results',
+    `exam_id=eq.${session.exam_id}&participant_id=eq.${session.participant_id}`
+  );
+  await deleteSupabaseRows(
+    'exam_sessions',
+    `exam_id=eq.${session.exam_id}&participant_id=eq.${session.participant_id}`
+  );
+  broadcastMonitoringEvent({
+    type: 'reset',
+    examId: session.exam_id,
+    sessionId,
+  });
   res.json({ ok: true });
 });
 
 app.post('/api/admin/sessions/:sessionId/force-finish', requireAdmin, (req, res) => {
   const sessionId = Number(req.params.sessionId);
-  const session = db.prepare('SELECT id, status FROM exam_sessions WHERE id = ?').get(sessionId) as any;
+  const session = db
+    .prepare('SELECT id, exam_id, status FROM exam_sessions WHERE id = ?')
+    .get(sessionId) as { id: number; exam_id: number; status: string } | undefined;
   if (!session) {
     res.status(404).json({ error: 'Sesi tidak ditemukan' });
     return;
   }
   const result = gradeExamSession(sessionId, 'completed');
   triggerAutoPushToSupabase({ scope: 'runtime', sessionId, urgent: true });
+  broadcastMonitoringEvent({
+    type: 'submitted',
+    examId: session.exam_id,
+    sessionId,
+  });
   res.json({ ok: true, result });
 });
 
 // Results Matrix
-app.get('/api/admin/results', requireAdmin, (req, res) => {
+app.get('/api/admin/results', requireAdmin, async (req, res) => {
+  await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
   const examId = req.query.exam_id ? Number(req.query.exam_id) : null;
   const classFilter = req.query.class_name ? String(req.query.class_name) : null;
 
@@ -1742,6 +1971,60 @@ async function startServer() {
   });
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;
+
+  const monitoringWss = new WebSocketServer({ noServer: true });
+  monitoringWss.on('connection', (ws) => {
+    monitoringWsClients.add(ws);
+    ws.send(
+      JSON.stringify({
+        type: 'connected',
+        timestamp: new Date().toISOString(),
+      })
+    );
+    ws.on('close', () => {
+      monitoringWsClients.delete(ws);
+    });
+    ws.on('error', () => {
+      monitoringWsClients.delete(ws);
+    });
+  });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    const rawUrl = request.url || '';
+    if (!rawUrl.startsWith('/ws/monitoring')) {
+      return;
+    }
+    try {
+      const parsedUrl = new URL(rawUrl, 'http://localhost');
+      const token = parsedUrl.searchParams.get('token') || '';
+      if (!verifyAdminToken(token)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      monitoringWss.handleUpgrade(request, socket, head, (ws) => {
+        monitoringWss.emit('connection', ws, request);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  // Periodic cross-instance Supabase runtime sync while Proctor Monitoring is open
+  setInterval(async () => {
+    if (monitoringWsClients.size === 0) return;
+    try {
+      const syncRes = await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 3000 });
+      if (syncRes.changed) {
+        broadcastMonitoringEvent({
+          type: 'session_updated',
+          examId: syncRes.changedExamIds[0],
+        });
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, 3500);
 }
 
 startServer();

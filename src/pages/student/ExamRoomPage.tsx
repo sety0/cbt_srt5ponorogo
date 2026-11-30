@@ -23,7 +23,7 @@ import { MathRenderer } from '../../components/cbt/MathRenderer';
 import { QuestionNavigator } from '../../components/cbt/QuestionNavigator';
 import { useAntiCheat } from '../../hooks/useAntiCheat';
 import { useExamSync } from '../../hooks/useExamSync';
-import { apiFetch } from '../../lib/api';
+import { ApiError, apiFetch } from '../../lib/api';
 import { useExamStore } from '../../store/examStore';
 import { useThemeStore } from '../../store/themeStore';
 import type { OptionKey } from '../../types/cbt';
@@ -62,7 +62,22 @@ export const ExamRoomPage: React.FC = () => {
   useEffect(() => {
     if (!session || !exam || !participant || questions.length === 0) {
       navigate('/login', { replace: true });
+      return;
     }
+    let cancelled = false;
+    apiFetch<{ exists: boolean; status?: string }>(`/api/student/session-status/${session.id}`)
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.exists) {
+          setRemoteLockNotice('Sesi ujian telah direset oleh Proktor. Silakan login ulang.');
+        } else if (res.status && res.status !== 'in_progress') {
+          setRemoteLockNotice('Sesi ujian telah dikunci atau diselesaikan oleh Proktor.');
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [session, exam, participant, questions.length, navigate]);
 
   const { syncStatus, flushSyncNow } = useExamSync({
@@ -112,9 +127,12 @@ export const ExamRoomPage: React.FC = () => {
       }
       clearExamSession();
       navigate(`/ujian/selesai?session_id=${finishedId}`, { replace: true });
-    } catch {
+    } catch (err) {
       setSubmitting(false);
       setConfirmSubmitOpen(false);
+      if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
+        setRemoteLockNotice(err.message);
+      }
     }
   }, [session, submitting, clearExamSession, navigate]);
 
