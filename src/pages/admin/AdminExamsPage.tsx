@@ -1,5 +1,5 @@
-import { Edit2, Plus, Trash2, X } from 'lucide-react';
-import React, { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, CheckCircle2, Edit2, Plus, Search, Trash2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../../lib/api';
 import type { Exam, ExamStatus } from '../../types/cbt';
 
@@ -20,6 +20,21 @@ export const AdminExamsPage: React.FC = () => {
   const [showResultToStudent, setShowResultToStudent] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [syncNotice, setSyncNotice] = useState<{ type: 'success' | 'warning'; text: string } | null>(
+    null
+  );
+
+  const filteredExams = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return exams;
+    return exams.filter(
+      (ex) =>
+        ex.subject_name.toLowerCase().includes(q) ||
+        ex.title.toLowerCase().includes(q) ||
+        (ex.exam_token || '').toLowerCase().includes(q)
+    );
+  }, [exams, searchQuery]);
 
   const loadExams = useCallback(async () => {
     setLoading(true);
@@ -78,14 +93,15 @@ export const AdminExamsPage: React.FC = () => {
         randomize_questions: randomizeQuestions,
         show_result_to_student: showResultToStudent,
       };
+      let saveRes: { cloud_synced?: boolean; cloud_message?: string };
       if (editing) {
-        await apiFetch(`/api/admin/exams/${editing.id}`, {
+        saveRes = await apiFetch(`/api/admin/exams/${editing.id}`, {
           method: 'PUT',
           admin: true,
           body: JSON.stringify(payload),
         });
       } else {
-        await apiFetch('/api/admin/exams', {
+        saveRes = await apiFetch('/api/admin/exams', {
           method: 'POST',
           admin: true,
           body: JSON.stringify(payload),
@@ -93,6 +109,17 @@ export const AdminExamsPage: React.FC = () => {
       }
       setModalOpen(false);
       await loadExams();
+      if (saveRes.cloud_synced === false) {
+        setSyncNotice({
+          type: 'warning',
+          text: `Paket "${payload.subject_name}" tersimpan lokal, namun belum tersinkron ke Supabase (${saveRes.cloud_message || 'periksa koneksi Supabase'}).`,
+        });
+      } else {
+        setSyncNotice({
+          type: 'success',
+          text: `Paket "${payload.subject_name}" berhasil disimpan dan tersinkron ke Supabase.`,
+        });
+      }
     } catch (err: any) {
       setError(err?.message || 'Gagal menyimpan paket ujian.');
     } finally {
@@ -127,6 +154,51 @@ export const AdminExamsPage: React.FC = () => {
         </button>
       </div>
 
+      {syncNotice && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium ${
+            syncNotice.type === 'warning'
+              ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+              : 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            {syncNotice.type === 'warning' ? (
+              <AlertCircle className="h-4 w-4 shrink-0" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            )}
+            {syncNotice.text}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSyncNotice(null)}
+            className="rounded p-1 hover:bg-black/5 dark:hover:bg-white/10"
+            aria-label="Tutup notifikasi"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {exams.length > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+          <div className="relative flex-1 max-w-md">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari paket ujian, mata pelajaran, atau token..."
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-1.5 text-xs"
+            />
+          </div>
+          <div className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            Menampilkan {filteredExams.length} dari {exams.length} paket ujian
+          </div>
+        </div>
+      )}
+
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         {loading ? (
           <div className="p-8 space-y-3">
@@ -134,9 +206,11 @@ export const AdminExamsPage: React.FC = () => {
               <div key={i} className="h-12 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
             ))}
           </div>
-        ) : exams.length === 0 ? (
+        ) : filteredExams.length === 0 ? (
           <div className="p-10 text-center text-xs text-slate-500">
-            Belum ada paket ujian. Klik &ldquo;Buat Paket Ujian&rdquo; untuk memulai.
+            {exams.length === 0
+              ? 'Belum ada paket ujian. Klik "Buat Paket Ujian" untuk memulai.'
+              : 'Tidak ada paket ujian yang cocok dengan kata kunci pencarian.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -155,7 +229,7 @@ export const AdminExamsPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {exams.map((ex) => (
+                {filteredExams.map((ex) => (
                   <tr key={ex.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                     <td className="px-5 py-3.5 font-semibold text-slate-900 dark:text-white">
                       {ex.title}

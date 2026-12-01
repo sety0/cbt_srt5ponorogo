@@ -16,10 +16,12 @@ import { POSTGRES_SCHEMA_BLUEPRINT } from './src/server/postgresBlueprint.ts';
 import {
   checkRemoteSessionExists,
   deleteSupabaseRows,
+  ensureSqliteSequenceSyncedWithSupabase,
   flushPendingLocalChangesBeforePull,
   getSanitizedSupabaseConfig,
   hydrateFromSupabaseOnStartup,
   markSessionRecentlyReset,
+  pullCatalogUpdatesFromSupabase,
   pullMasterDataFromSupabase,
   pullRuntimeUpdatesFromSupabase,
   pushLocalDataToSupabase,
@@ -131,7 +133,8 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, server_now: new Date().toISOString() });
 });
 
-app.get('/api/public/bootstrap', (_req, res) => {
+app.get('/api/public/bootstrap', async (_req, res) => {
+  await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
   const institution = db
     .prepare(
       'SELECT id, school_name, logo_url, academic_year, exam_event_name, default_kkm, updated_at FROM institution_settings LIMIT 1'
@@ -911,6 +914,8 @@ app.post('/api/admin/participants', requireAdmin, async (req, res) => {
     return;
   }
 
+  await ensureSqliteSequenceSyncedWithSupabase('participants');
+
   try {
     const info = db
       .prepare('INSERT INTO participants (exam_number, full_name, gender, room, class_name, is_active) VALUES (?, ?, ?, ?, ?, ?)')
@@ -1004,6 +1009,8 @@ app.post('/api/admin/participants/import', requireAdmin, async (req, res) => {
     return;
   }
 
+  await ensureSqliteSequenceSyncedWithSupabase('participants');
+
   let inserted = 0;
   let skipped = 0;
   const duplicates: string[] = [];
@@ -1051,7 +1058,8 @@ app.post('/api/admin/participants/import', requireAdmin, async (req, res) => {
 });
 
 // Exams CRUD
-app.get('/api/admin/exams', requireAdmin, (_req, res) => {
+app.get('/api/admin/exams', requireAdmin, async (_req, res) => {
+  await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
   const rows = db
     .prepare(`
       SELECT e.*, (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.id) AS question_count
@@ -1087,6 +1095,7 @@ app.post('/api/admin/exams', requireAdmin, async (req, res) => {
   }
   const d = parsed.data;
   const isActive = d.status === 'Aktif' ? 1 : 0;
+  await ensureSqliteSequenceSyncedWithSupabase('exams');
   const info = db
     .prepare(`
       INSERT INTO exams (title, subject_name, exam_token, duration_minutes, kkm, status, is_active, randomize_questions, show_result_to_student)
@@ -1171,12 +1180,13 @@ app.delete('/api/admin/exams/:id', requireAdmin, async (req, res) => {
 });
 
 // Questions CRUD (Admin gets correct_answer)
-app.get('/api/admin/questions', requireAdmin, (req, res) => {
+app.get('/api/admin/questions', requireAdmin, async (req, res) => {
   const examId = Number(req.query.exam_id);
   if (!Number.isInteger(examId) || examId <= 0) {
     res.status(400).json({ error: 'Parameter exam_id wajib disertakan' });
     return;
   }
+  await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000, targetExamId: examId }).catch(() => {});
   const questions = db
     .prepare('SELECT * FROM questions WHERE exam_id = ? ORDER BY question_number ASC, id ASC')
     .all(examId);
@@ -1209,6 +1219,7 @@ app.post('/api/admin/questions', requireAdmin, async (req, res) => {
     return;
   }
   const q = parsed.data;
+  await ensureSqliteSequenceSyncedWithSupabase('questions');
   const info = db
     .prepare(`
       INSERT INTO questions (
@@ -1268,6 +1279,8 @@ app.post('/api/admin/questions/bulk', requireAdmin, async (req, res) => {
     res.status(404).json({ error: 'Paket ujian tidak ditemukan.' });
     return;
   }
+
+  await ensureSqliteSequenceSyncedWithSupabase('questions');
 
   const insertStmt = db.prepare(`
     INSERT INTO questions (
@@ -1936,7 +1949,7 @@ app.post('/api/admin/supabase/test', requireAdmin, async (req, res) => {
 app.post('/api/admin/supabase/sync-push', requireAdmin, async (_req, res) => {
   resetSupabaseAutoSyncBackoff();
   try {
-    const result = await pushLocalDataToSupabase({ pruneRemoteDeleted: true });
+    const result = await pushLocalDataToSupabase({ pruneRemoteDeleted: false });
     res.json({ ...result, config: getSanitizedSupabaseConfig() });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Gagal mengirim data ke Supabase.' });

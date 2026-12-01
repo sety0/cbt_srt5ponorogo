@@ -1904,6 +1904,272 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
   return runtimePullInFlight;
 }
 
+export async function ensureSqliteSequenceSyncedWithSupabase(
+  tableName: 'exams' | 'questions' | 'participants'
+): Promise<void> {
+  const cfg = getEffectiveSupabaseConfig();
+  if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
+    return;
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      `${cfg.supabase_url}/rest/v1/${tableName}?select=id&order=id.desc&limit=1`,
+      {
+        headers: {
+          apikey: cfg.supabase_service_key,
+          Authorization: `Bearer ${cfg.supabase_service_key}`,
+        },
+      },
+      3000
+    );
+    if (!res.ok) return;
+    const rows = (await res.json()) as Array<{ id?: number }>;
+    const remoteMax = Number(rows[0]?.id || 0);
+    if (!Number.isInteger(remoteMax) || remoteMax <= 0) return;
+
+    const localRow = db
+      .prepare(`SELECT COALESCE(MAX(id), 0) AS max_id FROM ${tableName}`)
+      .get() as { max_id: number };
+    const targetSeq = Math.max(remoteMax, Number(localRow?.max_id || 0));
+
+    const seqRow = db
+      .prepare('SELECT seq FROM sqlite_sequence WHERE name = ?')
+      .get(tableName) as { seq: number } | undefined;
+
+    if (seqRow) {
+      if (targetSeq > Number(seqRow.seq)) {
+        db.prepare('UPDATE sqlite_sequence SET seq = ? WHERE name = ?').run(targetSeq, tableName);
+      }
+    } else if (targetSeq > 0) {
+      db.prepare('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run(tableName, targetSeq);
+    }
+  } catch {
+    // Offline fallback: keep local sequence
+  }
+}
+
+let catalogPullLastAt = 0;
+let catalogPullInFlight: Promise<{ changed: boolean }> | null = null;
+
+export async function pullCatalogUpdatesFromSupabase(options?: {
+  minIntervalMs?: number;
+  targetExamId?: number;
+}): Promise<{ changed: boolean }> {
+  const cfg = getEffectiveSupabaseConfig();
+  if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
+    return { changed: false };
+  }
+
+  const minIntervalMs = options?.minIntervalMs ?? 3000;
+  if (catalogPullInFlight) {
+    return catalogPullInFlight;
+  }
+  if (Date.now() - catalogPullLastAt < minIntervalMs) {
+    return { changed: false };
+  }
+
+  catalogPullInFlight = (async () => {
+    try {
+      const headers = {
+        apikey: cfg.supabase_service_key,
+        Authorization: `Bearer ${cfg.supabase_service_key}`,
+      };
+
+      const examsRes = await fetchWithTimeout(
+        `${cfg.supabase_url}/rest/v1/exams?select=*&order=id.asc&limit=1000`,
+        { headers },
+        5000
+      );
+      if (!examsRes.ok) {
+        catalogPullLastAt = Date.now();
+        return { changed: false };
+      }
+
+      const remoteExams = (await examsRes.json()) as any[];
+      const localExams = db
+        .prepare(
+          'SELECT id, title, subject_name, exam_token, duration_minutes, kkm, status, is_active, randomize_questions, show_result_to_student, (SELECT COUNT(*) FROM questions q WHERE q.exam_id = exams.id) AS qcount FROM exams'
+        )
+        .all() as any[];
+
+      const localById = new Map<number, any>(localExams.map((e) => [Number(e.id), e]));
+      const examsNeedingQuestions = new Set<number>();
+      let changed = false;
+
+      const upsertExamTx = db.transaction(() => {
+        for (const ex of remoteExams) {
+          const id = Number(ex.id);
+          if (!Number.isInteger(id) || id <= 0) continue;
+          if (dirtyExamIds.has(id)) continue;
+
+          const existing = localById.get(id);
+          const nextActive = ex.is_active ? 1 : 0;
+          const nextRand = ex.randomize_questions ? 1 : 0;
+          const nextShow = ex.show_result_to_student ? 1 : 0;
+          const nextStatus = ex.status || (nextActive ? 'Aktif' : 'Draft');
+          const nextToken = ex.exam_token || '';
+
+          if (!existing) {
+            db.prepare(`
+              INSERT INTO exams (id, title, subject_name, exam_token, duration_minutes, kkm, status, is_active, randomize_questions, show_result_to_student, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                subject_name = excluded.subject_name,
+                exam_token = excluded.exam_token,
+                duration_minutes = excluded.duration_minutes,
+                kkm = excluded.kkm,
+                status = excluded.status,
+                is_active = excluded.is_active,
+                randomize_questions = excluded.randomize_questions,
+                show_result_to_student = excluded.show_result_to_student
+            `).run(
+              id,
+              ex.title,
+              ex.subject_name,
+              nextToken,
+              ex.duration_minutes,
+              ex.kkm,
+              nextStatus,
+              nextActive,
+              nextRand,
+              nextShow,
+              ex.created_at || new Date().toISOString()
+            );
+            examsNeedingQuestions.add(id);
+            changed = true;
+          } else {
+            const differs =
+              existing.title !== ex.title ||
+              existing.subject_name !== ex.subject_name ||
+              (existing.exam_token || '') !== nextToken ||
+              Number(existing.duration_minutes) !== Number(ex.duration_minutes) ||
+              Number(existing.kkm) !== Number(ex.kkm) ||
+              existing.status !== nextStatus ||
+              Number(existing.is_active) !== nextActive ||
+              Number(existing.randomize_questions) !== nextRand ||
+              Number(existing.show_result_to_student) !== nextShow;
+
+            if (differs) {
+              db.prepare(`
+                UPDATE exams
+                SET title = ?, subject_name = ?, exam_token = ?, duration_minutes = ?, kkm = ?,
+                    status = ?, is_active = ?, randomize_questions = ?, show_result_to_student = ?
+                WHERE id = ?
+              `).run(
+                ex.title,
+                ex.subject_name,
+                nextToken,
+                ex.duration_minutes,
+                ex.kkm,
+                nextStatus,
+                nextActive,
+                nextRand,
+                nextShow,
+                id
+              );
+              changed = true;
+            }
+            if (Number(existing.qcount || 0) === 0 || options?.targetExamId === id) {
+              examsNeedingQuestions.add(id);
+            }
+          }
+        }
+        syncSqliteSequence('exams');
+      });
+      upsertExamTx();
+
+      const targetIds = Array.from(examsNeedingQuestions).filter((id) => !dirtyExamIds.has(id));
+      if (targetIds.length > 0) {
+        const fetchedQuestions: any[] = [];
+        for (let i = 0; i < targetIds.length; i += 25) {
+          const chunkIds = targetIds.slice(i, i + 25);
+          let lastQId: number | null = null;
+          while (true) {
+            const idFilter = lastQId !== null ? `&id=gt.${lastQId}` : '';
+            const qUrl = `${cfg.supabase_url}/rest/v1/questions?exam_id=in.(${chunkIds.join(',')})&select=*${idFilter}&order=id.asc&limit=1000`;
+            const qRes = await fetchWithTimeout(qUrl, { headers }, 6000);
+            if (!qRes.ok) break;
+            const page = (await qRes.json()) as any[];
+            if (page.length === 0) break;
+            fetchedQuestions.push(...page);
+            const last = Number(page[page.length - 1]?.id);
+            if (Number.isFinite(last)) lastQId = last;
+            if (page.length < 1000) break;
+          }
+        }
+
+        if (fetchedQuestions.length > 0) {
+          const qTx = db.transaction(() => {
+            const stmt = db.prepare(`
+              INSERT INTO questions (
+                id, exam_id, question_number, question_text, image_url,
+                option_a, option_b, option_c, option_d, option_e,
+                option_a_image, option_b_image, option_c_image, option_d_image, option_e_image,
+                correct_answer, score_weight
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                exam_id = excluded.exam_id,
+                question_number = excluded.question_number,
+                question_text = excluded.question_text,
+                image_url = excluded.image_url,
+                option_a = excluded.option_a,
+                option_b = excluded.option_b,
+                option_c = excluded.option_c,
+                option_d = excluded.option_d,
+                option_e = excluded.option_e,
+                option_a_image = excluded.option_a_image,
+                option_b_image = excluded.option_b_image,
+                option_c_image = excluded.option_c_image,
+                option_d_image = excluded.option_d_image,
+                option_e_image = excluded.option_e_image,
+                correct_answer = excluded.correct_answer,
+                score_weight = excluded.score_weight
+            `);
+            for (const q of fetchedQuestions) {
+              const rawAns = String(q.correct_answer || 'A').toUpperCase();
+              const safeAns = ['A', 'B', 'C', 'D', 'E'].includes(rawAns) ? rawAns : 'A';
+              stmt.run(
+                q.id,
+                q.exam_id,
+                Number(q.question_number) > 0 ? Number(q.question_number) : 1,
+                typeof q.question_text === 'string' && q.question_text.trim() ? q.question_text : '-',
+                q.image_url || null,
+                typeof q.option_a === 'string' && q.option_a.trim() ? q.option_a : '-',
+                typeof q.option_b === 'string' && q.option_b.trim() ? q.option_b : '-',
+                typeof q.option_c === 'string' && q.option_c.trim() ? q.option_c : '-',
+                typeof q.option_d === 'string' && q.option_d.trim() ? q.option_d : '-',
+                typeof q.option_e === 'string' && q.option_e.trim() ? q.option_e : '-',
+                q.option_a_image || null,
+                q.option_b_image || null,
+                q.option_c_image || null,
+                q.option_d_image || null,
+                q.option_e_image || null,
+                safeAns,
+                Number(q.score_weight) > 0 ? Number(q.score_weight) : 1
+              );
+            }
+            syncSqliteSequence('questions');
+          });
+          qTx();
+          changed = true;
+        }
+      }
+
+      catalogPullLastAt = Date.now();
+      return { changed };
+    } catch {
+      catalogPullLastAt = Date.now();
+      return { changed: false };
+    } finally {
+      catalogPullInFlight = null;
+    }
+  })();
+
+  return catalogPullInFlight;
+}
+
 export async function syncExamPackageToSupabaseNow(
   examId: number,
   options?: { replaceExistingQuestions?: boolean }
