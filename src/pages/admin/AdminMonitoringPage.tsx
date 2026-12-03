@@ -1,10 +1,12 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   Eye,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
+  Unlock,
   Users,
   X,
 } from 'lucide-react';
@@ -29,6 +31,7 @@ interface MonitoringResponse {
     not_started: number;
   };
   exam_summaries?: Record<number, ExamSessionSummary>;
+  empty_completed_count?: number;
   rows: MonitoringEntry[];
 }
 
@@ -40,9 +43,12 @@ export const AdminMonitoringPage: React.FC = () => {
   const [data, setData] = useState<MonitoringResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [liveEnabled, setLiveEnabled] = useState(true);
   const [logModalEntry, setLogModalEntry] = useState<MonitoringEntry | null>(null);
   const [actionBusyId, setActionBusyId] = useState<number | null>(null);
+  const [bulkReopenConfirming, setBulkReopenConfirming] = useState(false);
+  const [bulkReopenBusy, setBulkReopenBusy] = useState(false);
 
   const debounceRef = useRef<number | null>(null);
   const selectedExamRef = useRef(selectedExamId);
@@ -114,12 +120,38 @@ export const AdminMonitoringPage: React.FC = () => {
 
   const handleResetSession = async (sessionId: number) => {
     setActionBusyId(sessionId);
+    setActionMsg(null);
     try {
       await apiFetch(`/api/admin/sessions/${sessionId}/reset`, {
         method: 'POST',
         admin: true,
       });
+      setActionMsg('Sesi berhasil direset total (siswa dapat mulai dari awal).');
       await fetchMonitoring(selectedExamId);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Gagal mereset sesi.');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleReopenSession = async (sessionId: number) => {
+    setActionBusyId(sessionId);
+    setActionMsg(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; preserved_answers: number }>(
+        `/api/admin/sessions/${sessionId}/reopen`,
+        {
+          method: 'POST',
+          admin: true,
+        }
+      );
+      setActionMsg(
+        `Akses login dibuka kembali tanpa menghapus jawaban (${res.preserved_answers} jawaban tersimpan).`
+      );
+      await fetchMonitoring(selectedExamId);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Gagal membuka ulang akses login.');
     } finally {
       setActionBusyId(null);
     }
@@ -127,14 +159,44 @@ export const AdminMonitoringPage: React.FC = () => {
 
   const handleForceFinish = async (sessionId: number) => {
     setActionBusyId(sessionId);
+    setActionMsg(null);
     try {
       await apiFetch(`/api/admin/sessions/${sessionId}/force-finish`, {
         method: 'POST',
         admin: true,
       });
       await fetchMonitoring(selectedExamId);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Gagal menyelesaikan sesi.');
     } finally {
       setActionBusyId(null);
+    }
+  };
+
+  const handleBulkReopenEmptyCompleted = async () => {
+    if (selectedExamId === 'ACTIVE') return;
+    setBulkReopenBusy(true);
+    setActionMsg(null);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; reopened_count: number; message?: string }>(
+        `/api/admin/exams/${encodeURIComponent(selectedExamId)}/reopen-empty-completed`,
+        {
+          method: 'POST',
+          admin: true,
+        }
+      );
+      setBulkReopenConfirming(false);
+      setActionMsg(
+        res.reopened_count > 0
+          ? `Login dibuka kembali untuk ${res.reopened_count} peserta yang berstatus selesai tanpa jawaban. Peserta kini dapat login ulang untuk mengerjakan kembali.`
+          : res.message || 'Tidak ada sesi selesai tanpa jawaban yang perlu dibuka ulang.'
+      );
+      await fetchMonitoring(selectedExamId);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Gagal membuka ulang login massal.');
+    } finally {
+      setBulkReopenBusy(false);
     }
   };
 
@@ -168,6 +230,17 @@ export const AdminMonitoringPage: React.FC = () => {
   }, [data?.rows, searchQuery, statusFilter]);
 
   const isAllActiveMode = selectedExamId === 'ACTIVE';
+  const emptyCompletedCount = useMemo(() => {
+    if (typeof data?.empty_completed_count === 'number') {
+      return data.empty_completed_count;
+    }
+    return (data?.rows || []).filter(
+      (r) =>
+        (r.status === 'completed' || r.status === 'flagged_cheating') &&
+        r.final_score === null &&
+        r.answered_count === 0
+    ).length;
+  }, [data]);
 
   return (
     <div className="space-y-6">
@@ -208,6 +281,18 @@ export const AdminMonitoringPage: React.FC = () => {
           {errorMsg}
         </div>
       )}
+      {actionMsg && (
+        <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
+          <span>{actionMsg}</span>
+          <button
+            type="button"
+            onClick={() => setActionMsg(null)}
+            className="rounded p-0.5 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Exam & Search Filters */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
@@ -219,6 +304,7 @@ export const AdminMonitoringPage: React.FC = () => {
             value={selectedExamId}
             onChange={(e) => {
               const nextVal = e.target.value;
+              setBulkReopenConfirming(false);
               setSelectedExamId(nextVal);
               setLoading(true);
               void fetchMonitoring(nextVal);
@@ -320,6 +406,67 @@ export const AdminMonitoringPage: React.FC = () => {
         </div>
       )}
 
+      {/* Empty Completed Diagnostic & Recovery Banner */}
+      {data && emptyCompletedCount > 0 && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 text-xs text-amber-950 dark:text-amber-100">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  Terdeteksi {emptyCompletedCount} peserta berstatus Selesai namun belum memiliki
+                  jawaban &amp; nilai.
+                </p>
+                <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                  Jika peserta mengerjakan di server/peramban lain yang belum sempat terkirim ke
+                  cloud, buka menu <strong>Pengaturan Supabase → Push ke Supabase</strong> di
+                  server asal terlebih dahulu. Jika jawaban memang hilang, buka ulang login agar
+                  peserta dapat mengerjakan kembali.
+                </p>
+              </div>
+            </div>
+
+            {isAllActiveMode ? (
+              <span className="shrink-0 rounded-lg border border-amber-300 dark:border-amber-700 bg-white/70 dark:bg-slate-900/60 px-3 py-1.5 text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                Pilih paket ujian spesifik di filter atas untuk Buka Login Massal
+              </span>
+            ) : !bulkReopenConfirming ? (
+              <button
+                type="button"
+                disabled={bulkReopenBusy}
+                onClick={() => setBulkReopenConfirming(true)}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+              >
+                <Unlock className="h-3.5 w-3.5" />
+                Buka Login Massal ({emptyCompletedCount} Peserta)
+              </button>
+            ) : (
+              <div className="shrink-0 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={bulkReopenBusy}
+                  onClick={() => void handleBulkReopenEmptyCompleted()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <Unlock className="h-3.5 w-3.5" />
+                  {bulkReopenBusy
+                    ? 'Membuka Ulang...'
+                    : `Ya, Buka Ulang ${emptyCompletedCount} Login`}
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkReopenBusy}
+                  onClick={() => setBulkReopenConfirming(false)}
+                  className="rounded-lg border border-amber-400 dark:border-amber-700 px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                >
+                  Batal
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Monitoring Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         {loading || !data ? (
@@ -414,10 +561,23 @@ export const AdminMonitoringPage: React.FC = () => {
                               Selesaikan
                             </button>
                           )}
+                          {(row.status === 'completed' || row.status === 'flagged_cheating') && (
+                            <button
+                              type="button"
+                              disabled={actionBusyId === row.session_id}
+                              onClick={() => handleReopenSession(row.session_id!)}
+                              title="Buka ulang akses login tanpa menghapus jawaban tersimpan"
+                              className="inline-flex items-center gap-1 rounded-md border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-2.5 py-1 text-[11px] font-semibold text-blue-700 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/50"
+                            >
+                              <Unlock className="h-3 w-3" />
+                              Buka Login
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={actionBusyId === row.session_id}
                             onClick={() => handleResetSession(row.session_id!)}
+                            title="Reset total dari awal (menghapus semua jawaban)"
                             className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50"
                           >
                             <RotateCcw className="h-3 w-3" />
@@ -478,20 +638,34 @@ export const AdminMonitoringPage: React.FC = () => {
               ))}
             </div>
 
-            <div className="mt-5 flex justify-end gap-2">
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
               {logModalEntry.session_id && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const sid = logModalEntry.session_id!;
-                    setLogModalEntry(null);
-                    void handleResetSession(sid);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Reset &amp; Izinkan Ujian Ulang
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sid = logModalEntry.session_id!;
+                      setLogModalEntry(null);
+                      void handleReopenSession(sid);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                  >
+                    <Unlock className="h-3.5 w-3.5" />
+                    Buka Login (Simpan Jawaban)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sid = logModalEntry.session_id!;
+                      setLogModalEntry(null);
+                      void handleResetSession(sid);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reset Total (Hapus Jawaban)
+                  </button>
+                </>
               )}
               <button
                 type="button"

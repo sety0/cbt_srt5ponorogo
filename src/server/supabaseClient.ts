@@ -58,6 +58,8 @@ let autoPushQueued = false;
 let pendingFullSync = false;
 const dirtyExamIds = new Set<number>();
 const dirtyRuntimeSessionIds = new Set<number>();
+const inFlightRuntimeSessionIds = new Set<number>();
+const knownRemoteSessionPairs = new Set<string>();
 let consecutiveAutoSyncFailures = 0;
 let autoSyncPausedUntil = 0;
 
@@ -514,128 +516,177 @@ export async function uploadImageToSupabaseStorage(
   }
 }
 
-async function fetchRemoteKeyRows(
+async function fetchMaxRemoteId(
+  supabaseUrl: string,
+  serviceKey: string,
+  tableName: string
+): Promise<number> {
+  const res = await fetchWithTimeout(
+    `${supabaseUrl}/rest/v1/${tableName}?select=id&order=id.desc&limit=1`,
+    {
+      method: 'GET',
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+      },
+    },
+    10000
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(
+      `Tabel ${tableName}: gagal membaca ID maksimum (${errText || `HTTP ${res.status}`})`
+    );
+  }
+  const rows = (await res.json()) as Array<{ id?: number }>;
+  return Number(rows[0]?.id || 0);
+}
+
+async function fetchRemoteRowsKeyset(
   supabaseUrl: string,
   serviceKey: string,
   tableName: string,
-  selectCols: string
+  selectCols: string,
+  extraFilter?: string
 ): Promise<any[]> {
   const allRows: any[] = [];
   const pageSize = 1000;
-  let offset = 0;
+  let lastId: number | null = null;
+  const baseFilter = extraFilter ? `&${extraFilter}` : '';
 
   while (true) {
+    const idFilter = lastId !== null ? `&id=gt.${lastId}` : '';
+    const url = `${supabaseUrl}/rest/v1/${tableName}?select=${encodeURIComponent(selectCols)}${baseFilter}${idFilter}&order=id.asc&limit=${pageSize}`;
     const res = await fetchWithTimeout(
-      `${supabaseUrl}/rest/v1/${tableName}?select=${encodeURIComponent(selectCols)}&order=id.asc&limit=${pageSize}&offset=${offset}`,
+      url,
       {
         method: 'GET',
         headers: {
           apikey: serviceKey,
           Authorization: `Bearer ${serviceKey}`,
         },
-      }
+      },
+      20000
     );
     if (!res.ok) {
-      return [];
+      const errText = await res.text().catch(() => '');
+      throw new Error(
+        `Tabel ${tableName}: gagal membaca kunci sinkronisasi (${errText || `HTTP ${res.status}`})`
+      );
     }
     const page = (await res.json()) as any[];
-    allRows.push(...page);
+    if (page.length === 0) break;
+    for (const row of page) {
+      allRows.push(row);
+      const rid = Number(row.id);
+      if (Number.isFinite(rid)) {
+        lastId = lastId === null ? rid : Math.max(lastId, rid);
+      }
+    }
     if (page.length < pageSize) break;
-    offset += pageSize;
   }
 
   return allRows;
 }
 
-async function reconcileRemoteTableConflicts(
+async function upsertSupabaseByNaturalKey(
   supabaseUrl: string,
   serviceKey: string,
   tableName: string,
-  selectCols: string,
-  localRows: any[],
-  getNaturalKey: (row: any) => string
-): Promise<void> {
-  if (localRows.length === 0) return;
-
-  const remoteRows = await fetchRemoteKeyRows(supabaseUrl, serviceKey, tableName, selectCols);
-  if (remoteRows.length === 0) return;
-
-  const localKeyById = new Map<number, string>();
-  const localIdByKey = new Map<string, number>();
-
-  for (const row of localRows) {
-    const id = Number(row.id);
-    const key = getNaturalKey(row);
-    localKeyById.set(id, key);
-    localIdByKey.set(key, id);
-  }
-
-  const conflictIds: number[] = [];
-  for (const remote of remoteRows) {
-    const remoteId = Number(remote.id);
-    const remoteKey = getNaturalKey(remote);
-
-    const expectedKeyForId = localKeyById.get(remoteId);
-    const expectedIdForKey = localIdByKey.get(remoteKey);
-
-    if (
-      (expectedKeyForId !== undefined && expectedKeyForId !== remoteKey) ||
-      (expectedIdForKey !== undefined && expectedIdForKey !== remoteId)
-    ) {
-      conflictIds.push(remoteId);
-    }
-  }
-
-  if (conflictIds.length === 0) return;
-
-  for (let i = 0; i < conflictIds.length; i += 100) {
-    const batch = conflictIds.slice(i, i + 100);
-    const delRes = await fetchWithTimeout(
-      `${supabaseUrl}/rest/v1/${tableName}?id=in.(${batch.join(',')})`,
-      {
-        method: 'DELETE',
-        headers: {
-          apikey: serviceKey,
-          Authorization: `Bearer ${serviceKey}`,
-        },
-      }
-    );
-    if (!delRes.ok) {
-      const errText = await delRes.text().catch(() => '');
-      throw new Error(
-        `Gagal menyelesaikan konflik ID pada tabel ${tableName}: ${errText || `HTTP ${delRes.status}`}`
-      );
-    }
-  }
-}
-
-async function upsertWithLazyConflictResolution(
-  supabaseUrl: string,
-  serviceKey: string,
-  tableName: string,
+  onConflict: string,
   selectCols: string,
   rows: any[],
-  getNaturalKey: (row: any) => string
-): Promise<{ table: string; count: number }> {
-  if (rows.length === 0) return { table: tableName, count: 0 };
+  getNaturalKey: (row: any) => string,
+  extraFilter?: string
+): Promise<{ table: string; count: number; idMap: Map<number, number> }> {
+  const idMap = new Map<number, number>();
+  if (rows.length === 0) return { table: tableName, count: 0, idMap };
 
-  try {
-    return await upsertSupabaseTable(supabaseUrl, serviceKey, tableName, 'id', rows);
-  } catch (err: any) {
-    const msg = String(err?.message || '');
-    if (msg.includes('23505') || msg.toLowerCase().includes('duplicate key')) {
-      await reconcileRemoteTableConflicts(
+  const [remoteRows, initialMaxId] = await Promise.all([
+    fetchRemoteRowsKeyset(supabaseUrl, serviceKey, tableName, selectCols, extraFilter),
+    fetchMaxRemoteId(supabaseUrl, serviceKey, tableName),
+  ]);
+
+  const remoteIdByKey = new Map<string, number>();
+  const remoteKeyById = new Map<number, string>();
+  let nextSafeId = initialMaxId;
+
+  for (const remote of remoteRows) {
+    const rid = Number(remote.id);
+    const key = getNaturalKey(remote);
+    if (Number.isInteger(rid) && rid > 0) {
+      remoteIdByKey.set(key, rid);
+      remoteKeyById.set(rid, key);
+      if (rid > nextSafeId) nextSafeId = rid;
+    }
+  }
+
+  if (extraFilter) {
+    const candidateNewIds: number[] = [];
+    for (const row of rows) {
+      const key = getNaturalKey(row);
+      const localId = Number(row.id);
+      if (
+        !remoteIdByKey.has(key) &&
+        Number.isInteger(localId) &&
+        localId > 0 &&
+        localId <= nextSafeId &&
+        !remoteKeyById.has(localId)
+      ) {
+        candidateNewIds.push(localId);
+      }
+    }
+    for (let i = 0; i < candidateNewIds.length; i += 100) {
+      const batch = candidateNewIds.slice(i, i + 100);
+      const existingOutside = await fetchRemoteRowsKeyset(
         supabaseUrl,
         serviceKey,
         tableName,
         selectCols,
-        rows,
-        getNaturalKey
+        `id=in.(${batch.join(',')})`
       );
-      return await upsertSupabaseTable(supabaseUrl, serviceKey, tableName, 'id', rows);
+      for (const r of existingOutside) {
+        const rid = Number(r.id);
+        if (Number.isInteger(rid) && rid > 0) {
+          remoteKeyById.set(rid, getNaturalKey(r));
+          if (rid > nextSafeId) nextSafeId = rid;
+        }
+      }
     }
-    throw err;
   }
+
+  const assignedNewIds = new Set<number>();
+  const preparedRows = rows.map((row) => {
+    const localId = Number(row.id);
+    const key = getNaturalKey(row);
+    const existingRemoteId = remoteIdByKey.get(key);
+
+    if (existingRemoteId !== undefined) {
+      if (Number.isInteger(localId) && localId > 0) {
+        idMap.set(localId, existingRemoteId);
+      }
+      return { ...row, id: existingRemoteId };
+    }
+
+    let resolvedId = localId;
+    const idCollides =
+      !Number.isInteger(resolvedId) ||
+      resolvedId <= 0 ||
+      remoteKeyById.has(resolvedId) ||
+      assignedNewIds.has(resolvedId);
+    if (idCollides) {
+      nextSafeId += 1;
+      resolvedId = nextSafeId;
+    }
+    assignedNewIds.add(resolvedId);
+    if (Number.isInteger(localId) && localId > 0) {
+      idMap.set(localId, resolvedId);
+    }
+    return { ...row, id: resolvedId };
+  });
+
+  const res = await upsertSupabaseTable(supabaseUrl, serviceKey, tableName, onConflict, preparedRows);
+  return { ...res, idMap };
 }
 
 function queryRowsBySessionIds(tableName: 'exam_sessions' | 'student_answers' | 'exam_results', sessionIds: number[]) {
@@ -676,34 +727,104 @@ export async function pushRuntimeSessionsToSupabase(sessionIds: number[]) {
   const resultRows = queryRowsBySessionIds('exam_results', cleanIds);
 
   try {
-    const summary = [
-      await upsertWithLazyConflictResolution(
-        cfg.supabase_url,
-        cfg.supabase_service_key,
-        'exam_sessions',
-        'id,exam_id,participant_id',
-        sessionRows,
-        (r) => `${r.exam_id}:${r.participant_id}`
-      ),
-      await upsertWithLazyConflictResolution(
-        cfg.supabase_url,
-        cfg.supabase_service_key,
-        'student_answers',
-        'id,session_id,question_id',
-        answerRows,
-        (r) => `${r.session_id}:${r.question_id}`
-      ),
-      await upsertWithLazyConflictResolution(
-        cfg.supabase_url,
-        cfg.supabase_service_key,
-        'exam_results',
-        'id,exam_id,participant_id',
-        resultRows,
-        (r) => `${r.exam_id}:${r.participant_id}`
-      ),
-    ];
+    const examIds = Array.from(
+      new Set([
+        ...sessionRows.map((s: any) => Number(s.exam_id)),
+        ...resultRows.map((r: any) => Number(r.exam_id)),
+      ].filter((id) => Number.isInteger(id) && id > 0))
+    );
+    const examFilter = examIds.length > 0 ? `exam_id=in.(${examIds.join(',')})` : undefined;
 
-    const totalRows = summary.reduce((acc, s) => acc + s.count, 0);
+    const sessionRes = await upsertSupabaseByNaturalKey(
+      cfg.supabase_url,
+      cfg.supabase_service_key,
+      'exam_sessions',
+      'exam_id,participant_id',
+      'id,exam_id,participant_id',
+      sessionRows,
+      (r) => `${r.exam_id}:${r.participant_id}`,
+      examFilter
+    );
+    for (const s of sessionRows) {
+      knownRemoteSessionPairs.add(`${s.exam_id}:${s.participant_id}`);
+    }
+
+    const remappedAnswerRows = answerRows.map((a: any) => ({
+      ...a,
+      session_id: sessionRes.idMap.get(Number(a.session_id)) ?? Number(a.session_id),
+    }));
+    const remappedResultRows = resultRows.map((r: any) => ({
+      ...r,
+      session_id:
+        r.session_id !== null && r.session_id !== undefined
+          ? sessionRes.idMap.get(Number(r.session_id)) ?? Number(r.session_id)
+          : null,
+    }));
+
+    let answersCount = 0;
+    let resultsCount = 0;
+    let answerError: unknown = null;
+    let resultError: unknown = null;
+
+    if (remappedAnswerRows.length > 0) {
+      try {
+        const answersByRemoteSession = new Map<number, any[]>();
+        for (const a of remappedAnswerRows) {
+          const sid = Number(a.session_id);
+          const list = answersByRemoteSession.get(sid) || [];
+          list.push(a);
+          answersByRemoteSession.set(sid, list);
+        }
+        const uniqueRemoteSessionIds = Array.from(answersByRemoteSession.keys());
+        for (let i = 0; i < uniqueRemoteSessionIds.length; i += 60) {
+          const batchSids = uniqueRemoteSessionIds.slice(i, i + 60);
+          const batchAnswers: any[] = [];
+          for (const sid of batchSids) {
+            batchAnswers.push(...(answersByRemoteSession.get(sid) || []));
+          }
+          const ansRes = await upsertSupabaseByNaturalKey(
+            cfg.supabase_url,
+            cfg.supabase_service_key,
+            'student_answers',
+            'session_id,question_id',
+            'id,session_id,question_id',
+            batchAnswers,
+            (r) => `${r.session_id}:${r.question_id}`,
+            `session_id=in.(${batchSids.join(',')})`
+          );
+          answersCount += ansRes.count;
+        }
+      } catch (err) {
+        answerError = err;
+        console.warn('[Supabase Runtime Sync] Gagal sinkronisasi student_answers:', formatSupabaseError(err));
+      }
+    }
+
+    if (remappedResultRows.length > 0) {
+      try {
+        const resRes = await upsertSupabaseByNaturalKey(
+          cfg.supabase_url,
+          cfg.supabase_service_key,
+          'exam_results',
+          'exam_id,participant_id',
+          'id,exam_id,participant_id',
+          remappedResultRows,
+          (r) => `${r.exam_id}:${r.participant_id}`,
+          examFilter
+        );
+        resultsCount = resRes.count;
+      } catch (err) {
+        resultError = err;
+        console.warn('[Supabase Runtime Sync] Gagal sinkronisasi exam_results:', formatSupabaseError(err));
+      }
+    }
+
+    const firstSubError = answerError || resultError;
+    if (firstSubError) {
+      throw firstSubError;
+    }
+
+    const totalRows = sessionRes.count + answersCount + resultsCount;
     const now = new Date().toISOString();
     lastAutoSyncAt = now;
     db.prepare(
@@ -713,7 +834,7 @@ export async function pushRuntimeSessionsToSupabase(sessionIds: number[]) {
     return { ok: true, total_rows: totalRows };
   } catch (err: any) {
     const msg = String(err?.message || '');
-    // Jika tabel master (exams/participants) belum ada di Supabase, fallback full-push 1 kali
+    // Jika tabel master (exams/participants/questions) belum ada di Supabase, fallback full-push 1 kali
     if (msg.includes('23503') || msg.toLowerCase().includes('foreign key')) {
       return await pushLocalDataToSupabase();
     }
@@ -881,54 +1002,94 @@ export async function pushLocalDataToSupabase(options?: { pruneRemoteDeleted?: b
     })) as Array<{ id: number }>;
   const resultRows = db.prepare('SELECT * FROM exam_results').all() as Array<{ id: number }>;
 
+  const instSummary = await upsertSupabaseTable(
+    cfg.supabase_url,
+    cfg.supabase_service_key,
+    'institution_settings',
+    'id',
+    institutionRows
+  );
+  const examSummary = await upsertSupabaseTable(
+    cfg.supabase_url,
+    cfg.supabase_service_key,
+    'exams',
+    'id',
+    examRows
+  );
+  const participantSummary = await upsertSupabaseByNaturalKey(
+    cfg.supabase_url,
+    cfg.supabase_service_key,
+    'participants',
+    'exam_number',
+    'id,exam_number',
+    participantRows,
+    (r) => String(r.exam_number || '')
+  );
+  const questionSummary = await upsertSupabaseTable(
+    cfg.supabase_url,
+    cfg.supabase_service_key,
+    'questions',
+    'id',
+    questionRows
+  );
+
+  const remappedSessionRows = sessionRows.map((s: any) => ({
+    ...s,
+    participant_id: participantSummary.idMap.get(Number(s.participant_id)) ?? Number(s.participant_id),
+  }));
+  const sessionSummary = await upsertSupabaseByNaturalKey(
+    cfg.supabase_url,
+    cfg.supabase_service_key,
+    'exam_sessions',
+    'exam_id,participant_id',
+    'id,exam_id,participant_id',
+    remappedSessionRows,
+    (r) => `${r.exam_id}:${r.participant_id}`
+  );
+  for (const s of remappedSessionRows) {
+    knownRemoteSessionPairs.add(`${s.exam_id}:${s.participant_id}`);
+  }
+
+  const remappedAnswerRows = answerRows.map((a: any) => ({
+    ...a,
+    session_id: sessionSummary.idMap.get(Number(a.session_id)) ?? Number(a.session_id),
+  }));
+  const remappedResultRows = resultRows.map((r: any) => ({
+    ...r,
+    participant_id: participantSummary.idMap.get(Number(r.participant_id)) ?? Number(r.participant_id),
+    session_id:
+      r.session_id !== null && r.session_id !== undefined
+        ? sessionSummary.idMap.get(Number(r.session_id)) ?? Number(r.session_id)
+        : null,
+  }));
+
+  const answerSummary = await upsertSupabaseByNaturalKey(
+    cfg.supabase_url,
+    cfg.supabase_service_key,
+    'student_answers',
+    'session_id,question_id',
+    'id,session_id,question_id',
+    remappedAnswerRows,
+    (r) => `${r.session_id}:${r.question_id}`
+  );
+  const resultSummary = await upsertSupabaseByNaturalKey(
+    cfg.supabase_url,
+    cfg.supabase_service_key,
+    'exam_results',
+    'exam_id,participant_id',
+    'id,exam_id,participant_id',
+    remappedResultRows,
+    (r) => `${r.exam_id}:${r.participant_id}`
+  );
+
   const summary = [
-    await upsertSupabaseTable(
-      cfg.supabase_url,
-      cfg.supabase_service_key,
-      'institution_settings',
-      'id',
-      institutionRows
-    ),
-    await upsertSupabaseTable(cfg.supabase_url, cfg.supabase_service_key, 'exams', 'id', examRows),
-    await upsertWithLazyConflictResolution(
-      cfg.supabase_url,
-      cfg.supabase_service_key,
-      'participants',
-      'id,exam_number',
-      participantRows,
-      (r) => String(r.exam_number || '')
-    ),
-    await upsertSupabaseTable(
-      cfg.supabase_url,
-      cfg.supabase_service_key,
-      'questions',
-      'id',
-      questionRows
-    ),
-    await upsertWithLazyConflictResolution(
-      cfg.supabase_url,
-      cfg.supabase_service_key,
-      'exam_sessions',
-      'id,exam_id,participant_id',
-      sessionRows,
-      (r) => `${r.exam_id}:${r.participant_id}`
-    ),
-    await upsertWithLazyConflictResolution(
-      cfg.supabase_url,
-      cfg.supabase_service_key,
-      'student_answers',
-      'id,session_id,question_id',
-      answerRows,
-      (r) => `${r.session_id}:${r.question_id}`
-    ),
-    await upsertWithLazyConflictResolution(
-      cfg.supabase_url,
-      cfg.supabase_service_key,
-      'exam_results',
-      'id,exam_id,participant_id',
-      resultRows,
-      (r) => `${r.exam_id}:${r.participant_id}`
-    ),
+    instSummary,
+    examSummary,
+    { table: participantSummary.table, count: participantSummary.count },
+    questionSummary,
+    { table: sessionSummary.table, count: sessionSummary.count },
+    { table: answerSummary.table, count: answerSummary.count },
+    { table: resultSummary.table, count: resultSummary.count },
   ];
 
   let prunedRows = 0;
@@ -1166,6 +1327,7 @@ export async function pullMasterDataFromSupabase(options?: { replaceLocalIfHasDa
 
   const tx = db.transaction(() => {
     if (shouldReplace) {
+      knownRemoteSessionPairs.clear();
       db.prepare('DELETE FROM exam_results').run();
       db.prepare('DELETE FROM student_answers').run();
       db.prepare('DELETE FROM exam_sessions').run();
@@ -1348,6 +1510,7 @@ export async function pullMasterDataFromSupabase(options?: { replaceLocalIfHasDa
         JSON.stringify(safeParseJsonArray(s.violation_logs, [])),
         s.last_synced_at || new Date().toISOString()
       );
+      knownRemoteSessionPairs.add(`${s.exam_id}:${s.participant_id}`);
     }
 
     const sessionIds = new Set(
@@ -1487,33 +1650,59 @@ let runtimePullInFlight: Promise<{ changed: boolean; changedExamIds: number[] }>
 export function markSessionRecentlyReset(examId: number, participantId: number): void {
   const key = `${examId}:${participantId}`;
   recentlyResetSessionKeys.set(key, Date.now() + 20_000);
+  knownRemoteSessionPairs.delete(key);
+}
+
+export async function fetchRemoteSessionForLogin(
+  examId: number,
+  participantId: number
+): Promise<{
+  state: 'exists' | 'missing' | 'unknown';
+  session?: any;
+  answers?: any[];
+}> {
+  const cfg = getEffectiveSupabaseConfig();
+  if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
+    return { state: 'unknown' };
+  }
+  try {
+    const headers = {
+      apikey: cfg.supabase_service_key,
+      Authorization: `Bearer ${cfg.supabase_service_key}`,
+    };
+    const res = await fetchWithTimeout(
+      `${cfg.supabase_url}/rest/v1/exam_sessions?exam_id=eq.${examId}&participant_id=eq.${participantId}&select=*&limit=1`,
+      { headers },
+      5000
+    );
+    if (!res.ok) return { state: 'unknown' };
+    const rows = (await res.json()) as any[];
+    if (rows.length === 0) return { state: 'missing' };
+
+    const remoteSession = rows[0];
+    let answers: any[] | undefined;
+    if (remoteSession.status === 'in_progress') {
+      const ansRes = await fetchWithTimeout(
+        `${cfg.supabase_url}/rest/v1/student_answers?session_id=eq.${Number(remoteSession.id)}&select=*&limit=1000`,
+        { headers },
+        5000
+      );
+      if (ansRes.ok) {
+        answers = (await ansRes.json()) as any[];
+      }
+    }
+    return { state: 'exists', session: remoteSession, answers };
+  } catch {
+    return { state: 'unknown' };
+  }
 }
 
 export async function checkRemoteSessionExists(
   examId: number,
   participantId: number
 ): Promise<'exists' | 'missing' | 'unknown'> {
-  const cfg = getEffectiveSupabaseConfig();
-  if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
-    return 'unknown';
-  }
-  try {
-    const res = await fetchWithTimeout(
-      `${cfg.supabase_url}/rest/v1/exam_sessions?exam_id=eq.${examId}&participant_id=eq.${participantId}&select=id,status&limit=1`,
-      {
-        headers: {
-          apikey: cfg.supabase_service_key,
-          Authorization: `Bearer ${cfg.supabase_service_key}`,
-        },
-      },
-      5000
-    );
-    if (!res.ok) return 'unknown';
-    const rows = (await res.json()) as Array<{ id: number; status: string }>;
-    return rows.length > 0 ? 'exists' : 'missing';
-  } catch {
-    return 'unknown';
-  }
+  const res = await fetchRemoteSessionForLogin(examId, participantId);
+  return res.state;
 }
 
 function parseIsoMs(value: unknown): number {
@@ -1658,18 +1847,22 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
           }>;
 
         const localByPair = new Map<string, (typeof localSessions)[number]>();
+        const existingLocalSessionIds = new Set<number>();
         for (const ls of localSessions) {
           localByPair.set(`${ls.exam_id}:${ls.participant_id}`, ls);
+          existingLocalSessionIds.add(Number(ls.id));
         }
 
         const remoteSessionIdToLocalId = new Map<number, number>();
         const remoteSessionPairs = new Set<string>();
+        const unpushedLocalSessionIds: number[] = [];
 
         for (const rs of remoteSessions) {
           const examId = Number(rs.exam_id);
           const participantId = Number(rs.participant_id);
           const pairKey = `${examId}:${participantId}`;
           remoteSessionPairs.add(pairKey);
+          knownRemoteSessionPairs.add(pairKey);
           if (!localExamIds.has(examId) || !localParticipantIds.has(participantId)) {
             continue;
           }
@@ -1689,14 +1882,20 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
           const remoteViolations = Number(rs.violations_count ?? 0);
 
           if (!existing) {
-            const insertRes = db
-              .prepare(`
+            const remoteSid = Number(rs.id);
+            let newLocalId: number;
+            if (
+              Number.isInteger(remoteSid) &&
+              remoteSid > 0 &&
+              !existingLocalSessionIds.has(remoteSid)
+            ) {
+              db.prepare(`
                 INSERT INTO exam_sessions (
-                  exam_id, participant_id, question_order, start_time, end_time,
+                  id, exam_id, participant_id, question_order, start_time, end_time,
                   status, violations_count, violation_logs, last_synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-              `)
-              .run(
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `).run(
+                remoteSid,
                 examId,
                 participantId,
                 qOrderStr,
@@ -1707,12 +1906,35 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
                 vLogsStr,
                 rs.last_synced_at || new Date().toISOString()
               );
-            const newLocalId = Number(insertRes.lastInsertRowid);
-            remoteSessionIdToLocalId.set(Number(rs.id), newLocalId);
+              newLocalId = remoteSid;
+              existingLocalSessionIds.add(remoteSid);
+            } else {
+              const insertRes = db
+                .prepare(`
+                  INSERT INTO exam_sessions (
+                    exam_id, participant_id, question_order, start_time, end_time,
+                    status, violations_count, violation_logs, last_synced_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `)
+                .run(
+                  examId,
+                  participantId,
+                  qOrderStr,
+                  rs.start_time,
+                  rs.end_time,
+                  remoteStatus,
+                  remoteViolations,
+                  vLogsStr,
+                  rs.last_synced_at || new Date().toISOString()
+                );
+              newLocalId = Number(insertRes.lastInsertRowid);
+              existingLocalSessionIds.add(newLocalId);
+            }
+            remoteSessionIdToLocalId.set(remoteSid, newLocalId);
             changedExamIds.add(examId);
           } else {
             remoteSessionIdToLocalId.set(Number(rs.id), existing.id);
-            if (dirtyRuntimeSessionIds.has(existing.id)) {
+            if (dirtyRuntimeSessionIds.has(existing.id) || inFlightRuntimeSessionIds.has(existing.id)) {
               continue;
             }
             const localSyncedMs = parseIsoMs(existing.last_synced_at);
@@ -1724,6 +1946,10 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
               statusEscalated ||
               remoteViolations > Number(existing.violations_count)
             ) {
+              const nextViolations =
+                remoteSyncedMs > localSyncedMs && remoteStatus === 'in_progress'
+                  ? remoteViolations
+                  : Math.max(remoteViolations, Number(existing.violations_count));
               db.prepare(`
                 UPDATE exam_sessions
                 SET question_order = ?, start_time = ?, end_time = ?,
@@ -1734,28 +1960,45 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
                 rs.start_time,
                 rs.end_time,
                 remoteStatus,
-                Math.max(remoteViolations, Number(existing.violations_count)),
+                nextViolations,
                 vLogsStr,
                 rs.last_synced_at || existing.last_synced_at,
                 existing.id
               );
+              if (remoteStatus === 'in_progress') {
+                db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(existing.id);
+              }
               changedExamIds.add(examId);
             }
           }
         }
 
-        // Remove stale local sessions that were reset/deleted in Supabase
+        // Remove stale local sessions ONLY when previously confirmed in Supabase (so unpushed local sessions are never dropped)
         for (const ls of localSessions) {
           const pairKey = `${ls.exam_id}:${ls.participant_id}`;
           if (remoteSessionPairs.has(pairKey)) continue;
-          if (dirtyRuntimeSessionIds.has(ls.id)) continue;
+          if (
+            autoPushInFlight ||
+            pendingFullSync ||
+            dirtyRuntimeSessionIds.has(ls.id) ||
+            inFlightRuntimeSessionIds.has(ls.id)
+          ) {
+            continue;
+          }
           const localSyncedMs = parseIsoMs(ls.last_synced_at);
-          if (localSyncedMs > 0 && nowMs - localSyncedMs < 10_000) {
+          if (localSyncedMs > 0 && nowMs - localSyncedMs < 15_000) {
+            continue;
+          }
+          if (!knownRemoteSessionPairs.has(pairKey)) {
+            if (!recentlyResetSessionKeys.has(pairKey)) {
+              unpushedLocalSessionIds.push(ls.id);
+            }
             continue;
           }
           db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(ls.id);
           db.prepare('DELETE FROM student_answers WHERE session_id = ?').run(ls.id);
           db.prepare('DELETE FROM exam_sessions WHERE id = ?').run(ls.id);
+          knownRemoteSessionPairs.delete(pairKey);
           changedExamIds.add(ls.exam_id);
         }
 
@@ -1885,9 +2128,17 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
             changedExamIds.add(examId);
           }
         }
+
+        syncSqliteSequence('exam_sessions');
+        syncSqliteSequence('student_answers');
+        syncSqliteSequence('exam_results');
+        return unpushedLocalSessionIds;
       });
 
-      mergeTx();
+      const unpushedIds = mergeTx();
+      for (const sid of unpushedIds) {
+        triggerAutoPushToSupabase({ scope: 'runtime', sessionId: sid });
+      }
       runtimePullLastAt = Date.now();
       return {
         changed: changedExamIds.size > 0,
@@ -2255,10 +2506,11 @@ export async function syncParticipantsToSupabaseNow(): Promise<{
         is_active: Boolean(p.is_active),
       }));
 
-    await upsertWithLazyConflictResolution(
+    await upsertSupabaseByNaturalKey(
       cfg.supabase_url,
       cfg.supabase_service_key,
       'participants',
+      'exam_number',
       'id,exam_number',
       participantRows,
       (r) => String(r.exam_number || '')
@@ -2335,7 +2587,10 @@ async function flushAutoPushQueue() {
   }
 
   pendingFullSync = false;
-  dirtyRuntimeSessionIds.clear();
+  for (const id of runtimeIds) {
+    dirtyRuntimeSessionIds.delete(id);
+    inFlightRuntimeSessionIds.add(id);
+  }
   autoPushInFlight = true;
 
   try {
@@ -2379,6 +2634,9 @@ async function flushAutoPushQueue() {
     );
     scheduleAutoPushTimer(backoffMs + 500);
   } finally {
+    for (const id of runtimeIds) {
+      inFlightRuntimeSessionIds.delete(id);
+    }
     autoPushInFlight = false;
     if (
       autoPushQueued ||

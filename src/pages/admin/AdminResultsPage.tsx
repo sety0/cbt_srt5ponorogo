@@ -1,4 +1,4 @@
-import { CloudUpload, Download, Eye, FileSpreadsheet, FileText, Loader2, X } from 'lucide-react';
+import { AlertTriangle, CloudUpload, Download, Eye, FileSpreadsheet, FileText, Loader2, RefreshCw, X } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { GoogleSignInButton } from '../../components/admin/GoogleSignInButton';
 import { apiFetch } from '../../lib/api';
@@ -34,6 +34,8 @@ export const AdminResultsPage: React.FC = () => {
   const [selectedClass, setSelectedClass] = useState<string>('ALL');
   const [loading, setLoading] = useState(true);
   const [exportingAnswers, setExportingAnswers] = useState(false);
+  const [recalculating, setRecalculating] = useState(false);
+  const [missingNoAnswersCount, setMissingNoAnswersCount] = useState(0);
   const [notice, setNotice] = useState<{ type: 'warning' | 'success'; text: string } | null>(null);
 
   const [driveToken, setDriveToken] = useState<string | null>(() => getGoogleDriveAccessToken());
@@ -55,11 +57,15 @@ export const AdminResultsPage: React.FC = () => {
       const params = new URLSearchParams();
       if (examFilter !== 'ALL') params.set('exam_id', examFilter);
       if (classFilter !== 'ALL') params.set('class_name', classFilter);
-      const res = await apiFetch<{ results: AdminResultRow[] }>(
+      const res = await apiFetch<{
+        results: AdminResultRow[];
+        missing_results_no_answers_count?: number;
+      }>(
         `/api/admin/results?${params.toString()}`,
         { admin: true }
       );
       setResults(res.results);
+      setMissingNoAnswersCount(Number(res.missing_results_no_answers_count || 0));
     } finally {
       setLoading(false);
     }
@@ -158,6 +164,42 @@ export const AdminResultsPage: React.FC = () => {
       });
     } finally {
       setExportingAnswers(false);
+    }
+  };
+
+  const handleRecalculateScores = async () => {
+    setNotice(null);
+    setRecalculating(true);
+    try {
+      const payload =
+        selectedExamId !== 'ALL' ? { exam_id: Number(selectedExamId) } : {};
+      const res = await apiFetch<{
+        ok: boolean;
+        recalculated_count: number;
+        skipped_no_answers: number;
+        cloud_synced: boolean;
+      }>('/api/admin/results/recalculate', {
+        method: 'POST',
+        admin: true,
+        body: JSON.stringify(payload),
+      });
+      await loadResults(selectedExamId, selectedClass);
+      const cloudInfo = res.cloud_synced ? ' dan disinkronkan ke Supabase' : '';
+      const skipInfo =
+        res.skipped_no_answers > 0
+          ? ` (${res.skipped_no_answers} sesi tanpa rincian jawaban dilewati agar nilai lama tetap aman)`
+          : '';
+      setNotice({
+        type: 'success',
+        text: `Sinkronisasi selesai: ${res.recalculated_count} hasil peserta pada ${activeExamLabel} dihitung ulang sesuai kunci jawaban terbaru${cloudInfo}${skipInfo}.`,
+      });
+    } catch (err: any) {
+      setNotice({
+        type: 'warning',
+        text: err?.message || 'Gagal menyinkronkan nilai dengan kunci jawaban terbaru.',
+      });
+    } finally {
+      setRecalculating(false);
     }
   };
 
@@ -260,6 +302,15 @@ export const AdminResultsPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={results.length === 0 || recalculating}
+            onClick={() => void handleRecalculateScores()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-40 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-4 w-4 ${recalculating ? 'animate-spin' : ''}`} />
+            {recalculating ? 'Menyinkronkan...' : 'Sinkronkan Nilai & Kunci'}
+          </button>
           <button
             type="button"
             disabled={results.length === 0 || exportingAnswers}
@@ -400,6 +451,25 @@ export const AdminResultsPage: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {missingNoAnswersCount > 0 && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-950 dark:text-amber-100 flex items-start gap-2.5">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">
+              Ada {missingNoAnswersCount} sesi peserta berstatus Selesai pada filter ini yang belum
+              memiliki data jawaban &amp; nilai.
+            </p>
+            <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+              Jika peserta mengerjakan dari server lain yang belum tersinkron, jalankan{' '}
+              <strong>Push ke Supabase</strong> dari menu <strong>Pengaturan Supabase</strong> pada
+              server asal tersebut. Jika jawaban tidak tersedia, buka menu{' '}
+              <strong>Monitoring Live</strong>, pilih paket ujian terkait, lalu gunakan tombol{' '}
+              <strong>Buka Login Massal</strong> agar peserta dapat mengerjakan ulang.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">

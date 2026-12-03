@@ -14,9 +14,9 @@ import {
 } from './src/server/db.ts';
 import { POSTGRES_SCHEMA_BLUEPRINT } from './src/server/postgresBlueprint.ts';
 import {
-  checkRemoteSessionExists,
   deleteSupabaseRows,
   ensureSqliteSequenceSyncedWithSupabase,
+  fetchRemoteSessionForLogin,
   flushPendingLocalChangesBeforePull,
   getSanitizedSupabaseConfig,
   hydrateFromSupabaseOnStartup,
@@ -25,6 +25,7 @@ import {
   pullMasterDataFromSupabase,
   pullRuntimeUpdatesFromSupabase,
   pushLocalDataToSupabase,
+  pushRuntimeSessionsToSupabase,
   resetSupabaseAutoSyncBackoff,
   syncExamPackageToSupabaseNow,
   syncParticipantsToSupabaseNow,
@@ -284,6 +285,8 @@ app.post('/api/student/login', async (req, res) => {
     .prepare('SELECT * FROM exam_sessions WHERE exam_id = ? AND participant_id = ?')
     .get(exam_id, participant.id) as any;
 
+  const validQuestionIds = new Set(rawQuestions.map((q) => Number(q.id)));
+
   if (session) {
     const syncedMs = Date.parse(session.last_synced_at || '');
     const isOlderThanAutoPushWindow = !Number.isFinite(syncedMs) || Date.now() - syncedMs > 10_000;
@@ -292,8 +295,8 @@ app.post('/api/student/login', async (req, res) => {
       session.status === 'flagged_cheating' ||
       isOlderThanAutoPushWindow
     ) {
-      const remoteStatus = await checkRemoteSessionExists(exam_id, participant.id);
-      if (remoteStatus === 'missing') {
+      const remote = await fetchRemoteSessionForLogin(exam_id, participant.id);
+      if (remote.state === 'missing') {
         const cleanStaleTx = db.transaction(() => {
           db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(session.id);
           db.prepare('DELETE FROM student_answers WHERE session_id = ?').run(session.id);
@@ -301,7 +304,121 @@ app.post('/api/student/login', async (req, res) => {
         });
         cleanStaleTx();
         session = null;
+      } else if (remote.state === 'exists' && remote.session) {
+        const rs = remote.session;
+        const remoteSyncedMs = Date.parse(String(rs.last_synced_at || '')) || 0;
+        const localSyncedMs = Number.isFinite(syncedMs) ? syncedMs : 0;
+        const remoteReopened = rs.status === 'in_progress' && session.status !== 'in_progress';
+        if (remoteReopened || remoteSyncedMs > localSyncedMs) {
+          const qOrderStr = JSON.stringify(safeParseJsonArray<number>(rs.question_order, []));
+          const vLogsStr = JSON.stringify(safeParseJsonArray(rs.violation_logs, []));
+          const remoteStatus = ['in_progress', 'completed', 'flagged_cheating'].includes(
+            String(rs.status || '')
+          )
+            ? String(rs.status)
+            : 'in_progress';
+          const syncRemoteTx = db.transaction(() => {
+            db.prepare(`
+              UPDATE exam_sessions
+              SET question_order = ?, start_time = ?, end_time = ?,
+                  status = ?, violations_count = ?, violation_logs = ?, last_synced_at = ?
+              WHERE id = ?
+            `).run(
+              qOrderStr,
+              rs.start_time,
+              rs.end_time,
+              remoteStatus,
+              Number(rs.violations_count ?? 0),
+              vLogsStr,
+              rs.last_synced_at || session.last_synced_at,
+              session.id
+            );
+            if (remoteStatus === 'in_progress') {
+              db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(session.id);
+            }
+            if (Array.isArray(remote.answers) && remote.answers.length > 0) {
+              const upsertAns = db.prepare(`
+                INSERT INTO student_answers (session_id, question_id, selected_option, is_doubtful, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, question_id) DO UPDATE SET
+                  selected_option = excluded.selected_option,
+                  is_doubtful = excluded.is_doubtful,
+                  updated_at = excluded.updated_at
+              `);
+              for (const ra of remote.answers) {
+                const qId = Number(ra.question_id);
+                if (!validQuestionIds.has(qId)) continue;
+                upsertAns.run(
+                  session.id,
+                  qId,
+                  ra.selected_option ?? null,
+                  ra.is_doubtful ? 1 : 0,
+                  ra.updated_at || new Date().toISOString()
+                );
+              }
+            }
+          });
+          syncRemoteTx();
+          session = db.prepare('SELECT * FROM exam_sessions WHERE id = ?').get(session.id);
+        }
       }
+    }
+  } else {
+    const remote = await fetchRemoteSessionForLogin(exam_id, participant.id);
+    if (remote.state === 'exists' && remote.session) {
+      const rs = remote.session;
+      const qOrderStr = JSON.stringify(safeParseJsonArray<number>(rs.question_order, []));
+      const vLogsStr = JSON.stringify(safeParseJsonArray(rs.violation_logs, []));
+      const remoteStatus = ['in_progress', 'completed', 'flagged_cheating'].includes(
+        String(rs.status || '')
+      )
+        ? String(rs.status)
+        : 'in_progress';
+      const hydrateTx = db.transaction(() => {
+        const ins = db
+          .prepare(`
+            INSERT INTO exam_sessions (
+              exam_id, participant_id, question_order, start_time, end_time,
+              status, violations_count, violation_logs, last_synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            exam_id,
+            participant.id,
+            qOrderStr,
+            rs.start_time || new Date().toISOString(),
+            rs.end_time || new Date(Date.now() + exam.duration_minutes * 60_000).toISOString(),
+            remoteStatus,
+            Number(rs.violations_count ?? 0),
+            vLogsStr,
+            rs.last_synced_at || new Date().toISOString()
+          );
+        const localSid = Number(ins.lastInsertRowid);
+        if (Array.isArray(remote.answers) && remote.answers.length > 0) {
+          const upsertAns = db.prepare(`
+            INSERT INTO student_answers (session_id, question_id, selected_option, is_doubtful, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, question_id) DO UPDATE SET
+              selected_option = excluded.selected_option,
+              is_doubtful = excluded.is_doubtful,
+              updated_at = excluded.updated_at
+          `);
+          for (const ra of remote.answers) {
+            const qId = Number(ra.question_id);
+            if (!validQuestionIds.has(qId)) continue;
+            upsertAns.run(
+              localSid,
+              qId,
+              ra.selected_option ?? null,
+              ra.is_doubtful ? 1 : 0,
+              ra.updated_at || new Date().toISOString()
+            );
+          }
+        }
+        return localSid;
+      });
+      const localSid = hydrateTx();
+      session = db.prepare('SELECT * FROM exam_sessions WHERE id = ?').get(localSid);
     }
   }
 
@@ -411,9 +528,14 @@ app.get('/api/student/session-status/:sessionId', async (req, res) => {
     return;
   }
   const syncedMs = Date.parse(session.last_synced_at || '');
-  if (!Number.isFinite(syncedMs) || Date.now() - syncedMs > 10_000) {
-    const remoteState = await checkRemoteSessionExists(session.exam_id, session.participant_id);
-    if (remoteState === 'missing') {
+  let currentStatus = session.status;
+  if (
+    session.status !== 'in_progress' ||
+    !Number.isFinite(syncedMs) ||
+    Date.now() - syncedMs > 10_000
+  ) {
+    const remote = await fetchRemoteSessionForLogin(session.exam_id, session.participant_id);
+    if (remote.state === 'missing') {
       const cleanTx = db.transaction(() => {
         db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(session.id);
         db.prepare('DELETE FROM student_answers WHERE session_id = ?').run(session.id);
@@ -423,8 +545,45 @@ app.get('/api/student/session-status/:sessionId', async (req, res) => {
       res.json({ exists: false });
       return;
     }
+    if (remote.state === 'exists' && remote.session) {
+      const rs = remote.session;
+      const remoteSyncedMs = Date.parse(String(rs.last_synced_at || '')) || 0;
+      const localSyncedMs = Number.isFinite(syncedMs) ? syncedMs : 0;
+      const remoteReopened = rs.status === 'in_progress' && session.status !== 'in_progress';
+      if (remoteReopened || remoteSyncedMs > localSyncedMs) {
+        const remoteStatus = ['in_progress', 'completed', 'flagged_cheating'].includes(
+          String(rs.status || '')
+        )
+          ? String(rs.status)
+          : 'in_progress';
+        const vLogsStr = JSON.stringify(safeParseJsonArray(rs.violation_logs, []));
+        const updateTx = db.transaction(() => {
+          db.prepare(`
+            UPDATE exam_sessions
+            SET end_time = COALESCE(?, end_time),
+                status = ?,
+                violations_count = ?,
+                violation_logs = ?,
+                last_synced_at = ?
+            WHERE id = ?
+          `).run(
+            rs.end_time || null,
+            remoteStatus,
+            Number(rs.violations_count ?? 0),
+            vLogsStr,
+            rs.last_synced_at || session.last_synced_at,
+            session.id
+          );
+          if (remoteStatus === 'in_progress') {
+            db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(session.id);
+          }
+        });
+        updateTx();
+        currentStatus = remoteStatus;
+      }
+    }
   }
-  res.json({ exists: true, status: session.status });
+  res.json({ exists: true, status: currentStatus });
 });
 
 const syncSchema = z.object({
@@ -1128,6 +1287,107 @@ app.post('/api/admin/exams', requireAdmin, async (req, res) => {
   });
 });
 
+function recalculateExamResults(examId: number): {
+  updatedSessionIds: number[];
+  skippedNoAnswers: number;
+} {
+  const questionCountRow = db
+    .prepare('SELECT COUNT(*) AS c FROM questions WHERE exam_id = ?')
+    .get(examId) as { c: number } | undefined;
+  if (!questionCountRow || Number(questionCountRow.c) === 0) {
+    return { updatedSessionIds: [], skippedNoAnswers: 0 };
+  }
+
+  const sessions = db
+    .prepare(`
+      SELECT
+        es.id,
+        es.status,
+        er.id AS result_id,
+        COALESCE(er.total_correct, 0) AS total_correct,
+        COALESCE(er.total_wrong, 0) AS total_wrong
+      FROM exam_sessions es
+      LEFT JOIN exam_results er ON er.session_id = es.id
+      WHERE es.exam_id = ?
+        AND (es.status IN ('completed', 'flagged_cheating') OR er.id IS NOT NULL)
+    `)
+    .all(examId) as Array<{
+    id: number;
+    status: 'in_progress' | 'completed' | 'flagged_cheating';
+    result_id: number | null;
+    total_correct: number;
+    total_wrong: number;
+  }>;
+
+  const countMatchingAnswersStmt = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM student_answers
+    WHERE session_id = ?
+      AND question_id IN (SELECT id FROM questions WHERE exam_id = ?)
+  `);
+
+  const updatedSessionIds: number[] = [];
+  let skippedNoAnswers = 0;
+
+  for (const s of sessions) {
+    const matchRow = countMatchingAnswersStmt.get(s.id, examId) as { c: number } | undefined;
+    const hasMatchingAnswers = Number(matchRow?.c || 0) > 0;
+    if (!hasMatchingAnswers) {
+      skippedNoAnswers += 1;
+      continue;
+    }
+    const targetStatus = s.status === 'flagged_cheating' ? 'flagged_cheating' : 'completed';
+    gradeExamSession(s.id, targetStatus);
+    updatedSessionIds.push(s.id);
+  }
+
+  return { updatedSessionIds, skippedNoAnswers };
+}
+
+async function repairMissingExamResults(examId?: number): Promise<number[]> {
+  let sql = `
+    SELECT es.id, es.status
+    FROM exam_sessions es
+    WHERE es.status IN ('completed', 'flagged_cheating')
+      AND NOT EXISTS (
+        SELECT 1 FROM exam_results er
+        WHERE er.session_id = es.id OR (er.exam_id = es.exam_id AND er.participant_id = es.participant_id)
+      )
+      AND EXISTS (
+        SELECT 1 FROM student_answers sa
+        JOIN questions q ON q.id = sa.question_id AND q.exam_id = es.exam_id
+        WHERE sa.session_id = es.id
+      )
+  `;
+  const params: any[] = [];
+  if (examId && Number.isInteger(examId) && examId > 0) {
+    sql += ' AND es.exam_id = ?';
+    params.push(examId);
+  }
+
+  const candidates = db.prepare(sql).all(...params) as Array<{
+    id: number;
+    status: 'completed' | 'flagged_cheating';
+  }>;
+
+  if (candidates.length === 0) return [];
+
+  const repairedIds: number[] = [];
+  for (const s of candidates) {
+    try {
+      gradeExamSession(s.id, s.status === 'flagged_cheating' ? 'flagged_cheating' : 'completed');
+      repairedIds.push(s.id);
+    } catch {
+      // Ignore invalid/empty exam edge cases
+    }
+  }
+
+  if (repairedIds.length > 0) {
+    await pushRuntimeSessionsToSupabase(repairedIds).catch(() => {});
+  }
+  return repairedIds;
+}
+
 app.put('/api/admin/exams/:id', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const parsed = examSchema.safeParse(req.body);
@@ -1135,6 +1395,9 @@ app.put('/api/admin/exams/:id', requireAdmin, async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data ujian tidak valid' });
     return;
   }
+  const prevExam = db.prepare('SELECT kkm FROM exams WHERE id = ?').get(id) as
+    | { kkm: number }
+    | undefined;
   const d = parsed.data;
   const isActive = d.status === 'Aktif' ? 1 : 0;
   db.prepare(`
@@ -1154,6 +1417,12 @@ app.put('/api/admin/exams/:id', requireAdmin, async (req, res) => {
     d.show_result_to_student ? 1 : 0,
     id
   );
+  if (prevExam && Number(prevExam.kkm) !== Number(d.kkm)) {
+    const { updatedSessionIds } = recalculateExamResults(id);
+    if (updatedSessionIds.length > 0) {
+      await pushRuntimeSessionsToSupabase(updatedSessionIds).catch(() => {});
+    }
+  }
   const updated = db
     .prepare(
       'SELECT e.*, (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.id) AS question_count FROM exams e WHERE e.id = ?'
@@ -1373,24 +1642,16 @@ app.put('/api/admin/questions/weights', requireAdmin, async (req, res) => {
   tx();
 
   let recalculatedCount = 0;
+  let updatedSessionIds: number[] = [];
   if (recalculate_results) {
-    const finishedSessions = db
-      .prepare(
-        `SELECT id, status
-         FROM exam_sessions
-         WHERE exam_id = ? AND status IN ('completed', 'flagged_cheating')`
-      )
-      .all(exam_id) as Array<{ id: number; status: 'completed' | 'flagged_cheating' }>;
-
-    for (const session of finishedSessions) {
-      gradeExamSession(session.id, session.status);
-      recalculatedCount += 1;
-    }
+    const recalc = recalculateExamResults(exam_id);
+    updatedSessionIds = recalc.updatedSessionIds;
+    recalculatedCount = updatedSessionIds.length;
   }
 
   const sync = await syncExamPackageToSupabaseNow(exam_id);
-  if (recalculatedCount > 0) {
-    triggerAutoPushToSupabase();
+  if (updatedSessionIds.length > 0) {
+    await pushRuntimeSessionsToSupabase(updatedSessionIds).catch(() => {});
   }
   res.json({
     ok: true,
@@ -1412,7 +1673,17 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Data soal tidak valid' });
     return;
   }
+  const prevQuestion = db
+    .prepare('SELECT exam_id, correct_answer, score_weight FROM questions WHERE id = ?')
+    .get(id) as
+    | { exam_id: number; correct_answer: string; score_weight: number }
+    | undefined;
+  if (!prevQuestion) {
+    res.status(404).json({ error: 'Soal tidak ditemukan' });
+    return;
+  }
   const q = parsed.data;
+  const normalizedWeight = Math.round(q.score_weight * 100) / 100;
   db.prepare(`
     UPDATE questions
     SET exam_id = ?, question_number = ?, question_text = ?, image_url = ?,
@@ -1436,13 +1707,30 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
     q.option_d_image || null,
     q.option_e_image || null,
     q.correct_answer,
-    Math.round(q.score_weight * 100) / 100,
+    normalizedWeight,
     id
   );
+  const scoringChanged =
+    prevQuestion.correct_answer !== q.correct_answer ||
+    Number(prevQuestion.score_weight) !== normalizedWeight ||
+    prevQuestion.exam_id !== q.exam_id;
+  let recalculatedCount = 0;
+  if (scoringChanged) {
+    const recalc = recalculateExamResults(q.exam_id);
+    const updatedIds = [...recalc.updatedSessionIds];
+    if (prevQuestion.exam_id !== q.exam_id) {
+      updatedIds.push(...recalculateExamResults(prevQuestion.exam_id).updatedSessionIds);
+    }
+    recalculatedCount = updatedIds.length;
+    if (updatedIds.length > 0) {
+      await pushRuntimeSessionsToSupabase(updatedIds).catch(() => {});
+    }
+  }
   const updated = db.prepare('SELECT * FROM questions WHERE id = ?').get(id);
   const sync = await syncExamPackageToSupabaseNow(q.exam_id);
   res.json({
     question: updated,
+    recalculated_count: recalculatedCount,
     cloud_synced: sync.ok,
     cloud_message: sync.message,
   });
@@ -1450,8 +1738,17 @@ app.put('/api/admin/questions/:id', requireAdmin, async (req, res) => {
 
 app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
   const qId = Number(req.params.id);
+  const existing = db.prepare('SELECT exam_id FROM questions WHERE id = ?').get(qId) as
+    | { exam_id: number }
+    | undefined;
   db.prepare('DELETE FROM questions WHERE id = ?').run(qId);
   await deleteSupabaseRows('questions', `id=eq.${qId}`);
+  if (existing) {
+    const { updatedSessionIds } = recalculateExamResults(existing.exam_id);
+    if (updatedSessionIds.length > 0) {
+      await pushRuntimeSessionsToSupabase(updatedSessionIds).catch(() => {});
+    }
+  }
   res.json({ ok: true });
 });
 
@@ -1461,6 +1758,10 @@ app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
 
   const rawExamParam = String(req.query.exam_id || 'ACTIVE').trim().toUpperCase();
   const isAllActiveMode = rawExamParam === 'ACTIVE' || rawExamParam === 'ALL';
+  const parsedExamId = !isAllActiveMode ? Number(req.query.exam_id) : undefined;
+  await repairMissingExamResults(
+    parsedExamId && Number.isInteger(parsedExamId) && parsedExamId > 0 ? parsedExamId : undefined
+  ).catch(() => {});
 
   const summaryRows = db
     .prepare(`
@@ -1545,6 +1846,22 @@ app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
       not_started: Math.max(0, totalRegistered - rows.length),
     };
 
+    const emptyCompletedCount = (
+      db
+        .prepare(`
+          SELECT COUNT(*) AS c
+          FROM exam_sessions es
+          JOIN participants p ON p.id = es.participant_id
+          WHERE es.status IN ('completed', 'flagged_cheating')
+            AND NOT EXISTS (
+              SELECT 1 FROM exam_results er
+              WHERE er.session_id = es.id OR (er.exam_id = es.exam_id AND er.participant_id = es.participant_id)
+            )
+            AND NOT EXISTS (SELECT 1 FROM student_answers sa WHERE sa.session_id = es.id)
+        `)
+        .get() as { c: number }
+    ).c;
+
     res.json({
       exam: {
         id: 0,
@@ -1553,6 +1870,7 @@ app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
       },
       summary,
       exam_summaries: examSummaries,
+      empty_completed_count: Number(emptyCompletedCount || 0),
       rows,
     });
     return;
@@ -1623,7 +1941,113 @@ app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
     not_started: rows.filter((r) => r.status === 'not_started').length,
   };
 
-  res.json({ exam, summary, exam_summaries: examSummaries, rows });
+  const emptyCompletedCount = (
+    db
+      .prepare(`
+        SELECT COUNT(*) AS c
+        FROM exam_sessions es
+        JOIN participants p ON p.id = es.participant_id
+        WHERE es.exam_id = ?
+          AND p.is_active = 1
+          AND es.status IN ('completed', 'flagged_cheating')
+          AND NOT EXISTS (
+            SELECT 1 FROM exam_results er
+            WHERE er.session_id = es.id OR (er.exam_id = es.exam_id AND er.participant_id = es.participant_id)
+          )
+          AND NOT EXISTS (SELECT 1 FROM student_answers sa WHERE sa.session_id = es.id)
+      `)
+      .get(examId) as { c: number }
+  ).c;
+
+  res.json({
+    exam,
+    summary,
+    exam_summaries: examSummaries,
+    empty_completed_count: Number(emptyCompletedCount || 0),
+    rows,
+  });
+});
+
+app.post('/api/admin/exams/:examId/reopen-empty-completed', requireAdmin, async (req, res) => {
+  const examId = Number(req.params.examId);
+  if (!Number.isInteger(examId) || examId <= 0) {
+    res.status(400).json({ error: 'ID paket ujian tidak valid' });
+    return;
+  }
+
+  const exam = db
+    .prepare('SELECT id, duration_minutes FROM exams WHERE id = ?')
+    .get(examId) as { id: number; duration_minutes: number } | undefined;
+  if (!exam) {
+    res.status(404).json({ error: 'Paket ujian tidak ditemukan' });
+    return;
+  }
+
+  const targets = db
+    .prepare(`
+      SELECT es.id, es.participant_id, es.end_time
+      FROM exam_sessions es
+      WHERE es.exam_id = ?
+        AND es.status IN ('completed', 'flagged_cheating')
+        AND NOT EXISTS (
+          SELECT 1 FROM exam_results er
+          WHERE er.session_id = es.id OR (er.exam_id = es.exam_id AND er.participant_id = es.participant_id)
+        )
+        AND NOT EXISTS (SELECT 1 FROM student_answers sa WHERE sa.session_id = es.id)
+    `)
+    .all(examId) as Array<{ id: number; participant_id: number; end_time: string }>;
+
+  if (targets.length === 0) {
+    res.json({
+      ok: true,
+      reopened_count: 0,
+      message: 'Tidak ada sesi selesai tanpa jawaban yang perlu dibuka ulang.',
+    });
+    return;
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const minRemainingMs = 10 * 60_000;
+  const fallbackEndIso = new Date(
+    nowMs + Math.max(15, Number(exam.duration_minutes || 60)) * 60_000
+  ).toISOString();
+
+  const updateStmt = db.prepare(`
+    UPDATE exam_sessions
+    SET status = 'in_progress',
+        violations_count = 0,
+        violation_logs = '[]',
+        end_time = ?,
+        last_synced_at = ?
+    WHERE id = ?
+  `);
+
+  const reopenedIds: number[] = [];
+  const bulkTx = db.transaction(() => {
+    for (const row of targets) {
+      const currentEndMs = Date.parse(row.end_time || '');
+      const nextEndTime =
+        !Number.isFinite(currentEndMs) || currentEndMs <= nowMs + minRemainingMs
+          ? fallbackEndIso
+          : row.end_time;
+      updateStmt.run(nextEndTime, nowIso, row.id);
+      reopenedIds.push(row.id);
+    }
+  });
+  bulkTx();
+
+  await pushRuntimeSessionsToSupabase(reopenedIds).catch(() => {});
+
+  broadcastMonitoringEvent({
+    type: 'session_updated',
+    examId,
+  });
+
+  res.json({
+    ok: true,
+    reopened_count: reopenedIds.length,
+  });
 });
 
 app.post('/api/admin/sessions/:sessionId/reset', requireAdmin, async (req, res) => {
@@ -1659,6 +2083,70 @@ app.post('/api/admin/sessions/:sessionId/reset', requireAdmin, async (req, res) 
   res.json({ ok: true });
 });
 
+app.post('/api/admin/sessions/:sessionId/reopen', requireAdmin, async (req, res) => {
+  const sessionId = Number(req.params.sessionId);
+  const session = db
+    .prepare('SELECT id, exam_id, participant_id, end_time FROM exam_sessions WHERE id = ?')
+    .get(sessionId) as
+    | { id: number; exam_id: number; participant_id: number; end_time: string }
+    | undefined;
+  if (!session) {
+    res.status(404).json({ error: 'Sesi tidak ditemukan' });
+    return;
+  }
+
+  const exam = db
+    .prepare('SELECT duration_minutes FROM exams WHERE id = ?')
+    .get(session.exam_id) as { duration_minutes: number } | undefined;
+
+  const currentEndMs = Date.parse(session.end_time || '');
+  const nowMs = Date.now();
+  const minRemainingMs = 10 * 60_000;
+  const nextEndTime =
+    !Number.isFinite(currentEndMs) || currentEndMs <= nowMs + minRemainingMs
+      ? new Date(nowMs + Math.max(15, Number(exam?.duration_minutes || 60)) * 60_000).toISOString()
+      : session.end_time;
+  const nowIso = new Date(nowMs).toISOString();
+
+  const reopenTx = db.transaction(() => {
+    db.prepare('DELETE FROM exam_results WHERE session_id = ?').run(sessionId);
+    db.prepare(`
+      UPDATE exam_sessions
+      SET status = 'in_progress',
+          violations_count = 0,
+          violation_logs = '[]',
+          end_time = ?,
+          last_synced_at = ?
+      WHERE id = ?
+    `).run(nextEndTime, nowIso, sessionId);
+  });
+  reopenTx();
+
+  await deleteSupabaseRows(
+    'exam_results',
+    `exam_id=eq.${session.exam_id}&participant_id=eq.${session.participant_id}`
+  );
+  await pushRuntimeSessionsToSupabase([sessionId]).catch(() => {});
+
+  const preservedRow = db
+    .prepare(
+      'SELECT COUNT(*) AS c FROM student_answers WHERE session_id = ? AND selected_option IS NOT NULL'
+    )
+    .get(sessionId) as { c: number } | undefined;
+
+  broadcastMonitoringEvent({
+    type: 'session_updated',
+    examId: session.exam_id,
+    sessionId,
+  });
+
+  res.json({
+    ok: true,
+    preserved_answers: Number(preservedRow?.c || 0),
+    end_time: nextEndTime,
+  });
+});
+
 app.post('/api/admin/sessions/:sessionId/force-finish', requireAdmin, (req, res) => {
   const sessionId = Number(req.params.sessionId);
   const session = db
@@ -1680,8 +2168,16 @@ app.post('/api/admin/sessions/:sessionId/force-finish', requireAdmin, (req, res)
 
 // Results Matrix
 app.get('/api/admin/results', requireAdmin, async (req, res) => {
-  await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
   const examId = req.query.exam_id ? Number(req.query.exam_id) : null;
+  if (examId && Number.isInteger(examId) && examId > 0) {
+    await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000, targetExamId: examId }).catch(
+      () => {}
+    );
+  }
+  await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
+  await repairMissingExamResults(
+    examId && Number.isInteger(examId) && examId > 0 ? examId : undefined
+  ).catch(() => {});
   const classFilter = req.query.class_name ? String(req.query.class_name) : null;
 
   let query = `
@@ -1721,10 +2217,99 @@ app.get('/api/admin/results', requireAdmin, async (req, res) => {
   query += ' ORDER BY e.id ASC, er.final_score DESC, p.full_name ASC';
 
   const results = db.prepare(query).all(...params);
-  res.json({ results });
+
+  let missingQuery = `
+    SELECT COUNT(*) AS c
+    FROM exam_sessions es
+    JOIN participants p ON p.id = es.participant_id
+    WHERE es.status IN ('completed', 'flagged_cheating')
+      AND NOT EXISTS (
+        SELECT 1 FROM exam_results er
+        WHERE er.session_id = es.id OR (er.exam_id = es.exam_id AND er.participant_id = es.participant_id)
+      )
+      AND NOT EXISTS (SELECT 1 FROM student_answers sa WHERE sa.session_id = es.id)
+  `;
+  const missingParams: any[] = [];
+  if (examId) {
+    missingQuery += ' AND es.exam_id = ?';
+    missingParams.push(examId);
+  }
+  if (classFilter && classFilter !== 'ALL') {
+    missingQuery += ' AND p.class_name = ?';
+    missingParams.push(classFilter);
+  }
+  const missingRow = db.prepare(missingQuery).get(...missingParams) as { c: number } | undefined;
+
+  res.json({
+    results,
+    missing_results_no_answers_count: Number(missingRow?.c || 0),
+  });
 });
 
-app.get('/api/admin/results/answer-recap', requireAdmin, (req, res) => {
+app.post('/api/admin/results/recalculate', requireAdmin, async (req, res) => {
+  const rawExamId = req.body?.exam_id;
+  const examId =
+    rawExamId !== undefined && rawExamId !== null && rawExamId !== '' && rawExamId !== 'ALL'
+      ? Number(rawExamId)
+      : null;
+
+  if (examId !== null && (!Number.isInteger(examId) || examId <= 0)) {
+    res.status(400).json({ error: 'ID paket ujian tidak valid.' });
+    return;
+  }
+
+  if (examId !== null) {
+    const exam = db.prepare('SELECT id FROM exams WHERE id = ?').get(examId);
+    if (!exam) {
+      res.status(404).json({ error: 'Paket ujian tidak ditemukan.' });
+      return;
+    }
+    await pullCatalogUpdatesFromSupabase({ minIntervalMs: 0, targetExamId: examId }).catch(() => {});
+  } else {
+    const allExamIds = (db.prepare('SELECT id FROM exams').all() as Array<{ id: number }>).map(
+      (r) => r.id
+    );
+    await pullCatalogUpdatesFromSupabase({ minIntervalMs: 0 }).catch(() => {});
+    for (const id of allExamIds) {
+      await pullCatalogUpdatesFromSupabase({ minIntervalMs: 0, targetExamId: id }).catch(() => {});
+    }
+  }
+  await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 0 }).catch(() => {});
+
+  const targetExamIds =
+    examId !== null
+      ? [examId]
+      : (db.prepare('SELECT id FROM exams ORDER BY id ASC').all() as Array<{ id: number }>).map(
+          (r) => r.id
+        );
+
+  const allUpdatedSessionIds: number[] = [];
+  let totalSkipped = 0;
+
+  for (const id of targetExamIds) {
+    const { updatedSessionIds, skippedNoAnswers } = recalculateExamResults(id);
+    allUpdatedSessionIds.push(...updatedSessionIds);
+    totalSkipped += skippedNoAnswers;
+  }
+
+  let cloudSynced = false;
+  if (allUpdatedSessionIds.length > 0) {
+    const pushRes = await pushRuntimeSessionsToSupabase(allUpdatedSessionIds).catch(() => ({
+      ok: false,
+      total_rows: 0,
+    }));
+    cloudSynced = Boolean(pushRes.ok);
+  }
+
+  res.json({
+    ok: true,
+    recalculated_count: allUpdatedSessionIds.length,
+    skipped_no_answers: totalSkipped,
+    cloud_synced: cloudSynced,
+  });
+});
+
+app.get('/api/admin/results/answer-recap', requireAdmin, async (req, res) => {
   const examId = Number(req.query.exam_id);
   const classFilter = req.query.class_name ? String(req.query.class_name).trim() : null;
 
@@ -1732,6 +2317,11 @@ app.get('/api/admin/results/answer-recap', requireAdmin, (req, res) => {
     res.status(400).json({ error: 'Parameter exam_id wajib dipilih untuk melihat rekapan jawaban per soal.' });
     return;
   }
+
+  await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000, targetExamId: examId }).catch(
+    () => {}
+  );
+  await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
 
   const exam = db
     .prepare('SELECT id, title, subject_name, kkm FROM exams WHERE id = ?')
