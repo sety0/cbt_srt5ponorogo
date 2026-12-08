@@ -32,6 +32,7 @@ import {
   testSupabaseConnection,
   triggerAutoPushToSupabase,
   uploadImageToSupabaseStorage,
+  waitForStartupHydrationIfRunning,
 } from './src/server/supabaseClient.ts';
 
 dotenv.config();
@@ -135,6 +136,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/public/bootstrap', async (_req, res) => {
+  await waitForStartupHydrationIfRunning().catch(() => {});
   await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
   const institution = db
     .prepare(
@@ -160,7 +162,8 @@ app.get('/api/public/bootstrap', async (_req, res) => {
   res.json({ institution, exams, server_now: new Date().toISOString() });
 });
 
-app.get('/api/public/participant-lookup', (req, res) => {
+app.get('/api/public/participant-lookup', async (req, res) => {
+  await waitForStartupHydrationIfRunning().catch(() => {});
   const examNumber = String(req.query.exam_number || '').trim();
   if (!examNumber) {
     res.json({ found: false });
@@ -200,6 +203,7 @@ app.post('/api/student/login', async (req, res) => {
   }
 
   const { exam_number, full_name, exam_id, token } = parsed.data;
+  await waitForStartupHydrationIfRunning().catch(() => {});
 
   const participant = db
     .prepare('SELECT id, exam_number, full_name, gender, room, class_name, is_active, created_at FROM participants WHERE UPPER(exam_number) = UPPER(?)')
@@ -1218,6 +1222,7 @@ app.post('/api/admin/participants/import', requireAdmin, async (req, res) => {
 
 // Exams CRUD
 app.get('/api/admin/exams', requireAdmin, async (_req, res) => {
+  await waitForStartupHydrationIfRunning().catch(() => {});
   await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000 }).catch(() => {});
   const rows = db
     .prepare(`
@@ -1754,6 +1759,7 @@ app.delete('/api/admin/questions/:id', requireAdmin, async (req, res) => {
 
 // Live Monitoring & Session Reset
 app.get('/api/admin/monitoring', requireAdmin, async (req, res) => {
+  await waitForStartupHydrationIfRunning().catch(() => {});
   await pullRuntimeUpdatesFromSupabase({ minIntervalMs: 2000 }).catch(() => {});
 
   const rawExamParam = String(req.query.exam_id || 'ACTIVE').trim().toUpperCase();
@@ -2168,6 +2174,7 @@ app.post('/api/admin/sessions/:sessionId/force-finish', requireAdmin, (req, res)
 
 // Results Matrix
 app.get('/api/admin/results', requireAdmin, async (req, res) => {
+  await waitForStartupHydrationIfRunning().catch(() => {});
   const examId = req.query.exam_id ? Number(req.query.exam_id) : null;
   if (examId && Number.isInteger(examId) && examId > 0) {
     await pullCatalogUpdatesFromSupabase({ minIntervalMs: 3000, targetExamId: examId }).catch(
@@ -2179,6 +2186,11 @@ app.get('/api/admin/results', requireAdmin, async (req, res) => {
     examId && Number.isInteger(examId) && examId > 0 ? examId : undefined
   ).catch(() => {});
   const classFilter = req.query.class_name ? String(req.query.class_name) : null;
+  const rawDateFilter = req.query.date ? String(req.query.date).trim() : null;
+  const dateFilter =
+    rawDateFilter && rawDateFilter !== 'ALL' && /^\d{4}-\d{2}-\d{2}$/.test(rawDateFilter)
+      ? rawDateFilter
+      : null;
 
   let query = `
     SELECT
@@ -2214,6 +2226,10 @@ app.get('/api/admin/results', requireAdmin, async (req, res) => {
     query += ' AND p.class_name = ?';
     params.push(classFilter);
   }
+  if (dateFilter) {
+    query += " AND date(er.completed_at, '+7 hours') = ?";
+    params.push(dateFilter);
+  }
   query += ' ORDER BY e.id ASC, er.final_score DESC, p.full_name ASC';
 
   const results = db.prepare(query).all(...params);
@@ -2237,6 +2253,10 @@ app.get('/api/admin/results', requireAdmin, async (req, res) => {
   if (classFilter && classFilter !== 'ALL') {
     missingQuery += ' AND p.class_name = ?';
     missingParams.push(classFilter);
+  }
+  if (dateFilter) {
+    missingQuery += " AND date(COALESCE(es.last_synced_at, es.start_time), '+7 hours') = ?";
+    missingParams.push(dateFilter);
   }
   const missingRow = db.prepare(missingQuery).get(...missingParams) as { c: number } | undefined;
 
@@ -2312,6 +2332,11 @@ app.post('/api/admin/results/recalculate', requireAdmin, async (req, res) => {
 app.get('/api/admin/results/answer-recap', requireAdmin, async (req, res) => {
   const examId = Number(req.query.exam_id);
   const classFilter = req.query.class_name ? String(req.query.class_name).trim() : null;
+  const rawDateFilter = req.query.date ? String(req.query.date).trim() : null;
+  const dateFilter =
+    rawDateFilter && rawDateFilter !== 'ALL' && /^\d{4}-\d{2}-\d{2}$/.test(rawDateFilter)
+      ? rawDateFilter
+      : null;
 
   if (!Number.isInteger(examId) || examId <= 0) {
     res.status(400).json({ error: 'Parameter exam_id wajib dipilih untuk melihat rekapan jawaban per soal.' });
@@ -2374,6 +2399,10 @@ app.get('/api/admin/results/answer-recap', requireAdmin, async (req, res) => {
     resultQuery += ' AND p.class_name = ?';
     resultParams.push(classFilter);
   }
+  if (dateFilter) {
+    resultQuery += " AND date(er.completed_at, '+7 hours') = ?";
+    resultParams.push(dateFilter);
+  }
   resultQuery += ' ORDER BY p.class_name ASC, p.full_name ASC, er.id ASC';
 
   const resultRows = db.prepare(resultQuery).all(...resultParams) as Array<{
@@ -2404,6 +2433,10 @@ app.get('/api/admin/results/answer-recap', requireAdmin, async (req, res) => {
   if (classFilter && classFilter !== 'ALL') {
     answerQuery += ' AND p.class_name = ?';
     answerParams.push(classFilter);
+  }
+  if (dateFilter) {
+    answerQuery += " AND date(er.completed_at, '+7 hours') = ?";
+    answerParams.push(dateFilter);
   }
 
   const rawAnswers = db.prepare(answerQuery).all(...answerParams) as Array<{
@@ -2561,8 +2594,6 @@ app.post('/api/admin/supabase/sync-pull', requireAdmin, async (_req, res) => {
 // VITE DEV MIDDLEWARE / PRODUCTION STATIC HOSTING
 // ============================================================================
 async function startServer() {
-  await hydrateFromSupabaseOnStartup();
-
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2580,6 +2611,7 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`CBT Server running on http://0.0.0.0:${PORT}`);
+    void hydrateFromSupabaseOnStartup();
   });
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;

@@ -5,6 +5,8 @@ import defaultSchoolLogo from '../assets/images/regenerated_image_1794889064827.
 import type {
   AdminResultRow,
   AnswerRecapResponse,
+  DateRecapSummary,
+  DateSubjectRecapRow,
   InstitutionSettings,
   Participant,
   StudentResultResponse,
@@ -77,31 +79,245 @@ function fitTextSingleLine(doc: jsPDF, text: string, maxWidthMm: number): string
   return `${trimmed}…`;
 }
 
+const WIB_TIMEZONE = 'Asia/Jakarta';
+
+const wibDateKeyFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: WIB_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const wibDateLongFormatter = new Intl.DateTimeFormat('id-ID', {
+  timeZone: WIB_TIMEZONE,
+  weekday: 'long',
+  day: 'numeric',
+  month: 'long',
+  year: 'numeric',
+});
+
+const wibDateShortFormatter = new Intl.DateTimeFormat('id-ID', {
+  timeZone: WIB_TIMEZONE,
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+});
+
+const wibDateCompactFormatter = new Intl.DateTimeFormat('id-ID', {
+  timeZone: WIB_TIMEZONE,
+  weekday: 'short',
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+});
+
+const wibTimeFormatter = new Intl.DateTimeFormat('id-ID', {
+  timeZone: WIB_TIMEZONE,
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+export function parseTimestampToDate(value?: string | null): Date | null {
+  if (!value) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  let normalized = trimmed;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(trimmed)) {
+    normalized = `${trimmed.replace(' ', 'T')}Z`;
+  }
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return null;
+  return d;
+}
+
+function dateKeyToMiddayUtc(dateKey: string): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return null;
+  const d = new Date(`${dateKey}T05:00:00Z`);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function getWibDateKey(iso?: string | null): string {
+  const d = parseTimestampToDate(iso);
+  if (!d) return 'unknown';
+  return wibDateKeyFormatter.format(d);
+}
+
+export function formatWibDateLong(dateKey: string): string {
+  if (!dateKey || dateKey === 'unknown') return 'Tanggal Tidak Diketahui';
+  const d = dateKeyToMiddayUtc(dateKey);
+  if (!d) return dateKey;
+  return wibDateLongFormatter.format(d);
+}
+
+export function formatWibDateCompact(dateKey: string): string {
+  if (!dateKey || dateKey === 'unknown') return 'Tidak Diketahui';
+  const d = dateKeyToMiddayUtc(dateKey);
+  if (!d) return dateKey;
+  return wibDateCompactFormatter.format(d);
+}
+
+export function formatWibDateShort(dateKey: string): string {
+  if (!dateKey || dateKey === 'unknown') return '-';
+  const d = dateKeyToMiddayUtc(dateKey);
+  if (!d) return dateKey;
+  return wibDateShortFormatter.format(d);
+}
+
+export function formatWibDateTime(iso?: string | null): string {
+  const d = parseTimestampToDate(iso);
+  if (!d) return '-';
+  const datePart = wibDateShortFormatter.format(d);
+  const timePart = wibTimeFormatter.format(d).replace('.', ':');
+  return `${datePart}, ${timePart} WIB`;
+}
+
+export function buildDateRecapSummaries(results: AdminResultRow[]): DateRecapSummary[] {
+  const byDate = new Map<string, AdminResultRow[]>();
+  for (const row of results) {
+    const key = getWibDateKey(row.completed_at);
+    const list = byDate.get(key);
+    if (list) {
+      list.push(row);
+    } else {
+      byDate.set(key, [row]);
+    }
+  }
+
+  const summaries: DateRecapSummary[] = [];
+  for (const [dateKey, rows] of byDate.entries()) {
+    const totalParticipants = rows.length;
+    const examIds = new Set<number>();
+    const subjectSet = new Set<string>();
+    let sumScore = 0;
+    let passedCount = 0;
+    let flaggedCount = 0;
+    let highestScore = -Infinity;
+    let lowestScore = Infinity;
+
+    for (const r of rows) {
+      examIds.add(r.exam_id);
+      if (r.subject_name) subjectSet.add(r.subject_name);
+      const score = Number(r.final_score || 0);
+      sumScore += score;
+      if (r.passing_status === 'LULUS') passedCount += 1;
+      if (r.session_status === 'flagged_cheating') flaggedCount += 1;
+      if (score > highestScore) highestScore = score;
+      if (score < lowestScore) lowestScore = score;
+    }
+
+    summaries.push({
+      dateKey,
+      dateLabel: formatWibDateLong(dateKey),
+      dateShort: formatWibDateShort(dateKey),
+      totalParticipants,
+      examCount: examIds.size,
+      subjects: Array.from(subjectSet).sort((a, b) => a.localeCompare(b, 'id')),
+      passedCount,
+      failedCount: totalParticipants - passedCount,
+      passRate: totalParticipants > 0 ? (passedCount / totalParticipants) * 100 : 0,
+      avgScore: totalParticipants > 0 ? sumScore / totalParticipants : 0,
+      highestScore: totalParticipants > 0 ? highestScore : 0,
+      lowestScore: totalParticipants > 0 ? lowestScore : 0,
+      flaggedCount,
+    });
+  }
+
+  return summaries.sort((a, b) => {
+    if (a.dateKey === 'unknown') return 1;
+    if (b.dateKey === 'unknown') return -1;
+    return b.dateKey.localeCompare(a.dateKey);
+  });
+}
+
+export function buildDateSubjectBreakdown(results: AdminResultRow[]): DateSubjectRecapRow[] {
+  const groups = new Map<string, AdminResultRow[]>();
+  for (const row of results) {
+    const dateKey = getWibDateKey(row.completed_at);
+    const key = `${dateKey}__${row.exam_id}`;
+    const list = groups.get(key);
+    if (list) {
+      list.push(row);
+    } else {
+      groups.set(key, [row]);
+    }
+  }
+
+  const breakdown: DateSubjectRecapRow[] = [];
+  for (const rows of groups.values()) {
+    const sample = rows[0];
+    const dateKey = getWibDateKey(sample.completed_at);
+    const totalParticipants = rows.length;
+    let sumScore = 0;
+    let passedCount = 0;
+    let highestScore = -Infinity;
+    let lowestScore = Infinity;
+
+    for (const r of rows) {
+      const score = Number(r.final_score || 0);
+      sumScore += score;
+      if (r.passing_status === 'LULUS') passedCount += 1;
+      if (score > highestScore) highestScore = score;
+      if (score < lowestScore) lowestScore = score;
+    }
+
+    breakdown.push({
+      dateKey,
+      dateLabel: formatWibDateLong(dateKey),
+      examId: sample.exam_id,
+      examTitle: sample.exam_title,
+      subjectName: sample.subject_name,
+      kkm: sample.kkm,
+      totalParticipants,
+      passedCount,
+      failedCount: totalParticipants - passedCount,
+      passRate: totalParticipants > 0 ? (passedCount / totalParticipants) * 100 : 0,
+      avgScore: totalParticipants > 0 ? sumScore / totalParticipants : 0,
+      highestScore: totalParticipants > 0 ? highestScore : 0,
+      lowestScore: totalParticipants > 0 ? lowestScore : 0,
+    });
+  }
+
+  return breakdown.sort((a, b) => {
+    if (a.dateKey !== b.dateKey) {
+      if (a.dateKey === 'unknown') return 1;
+      if (b.dateKey === 'unknown') return -1;
+      return b.dateKey.localeCompare(a.dateKey);
+    }
+    return a.subjectName.localeCompare(b.subjectName, 'id') || a.examId - b.examId;
+  });
+}
+
 export function buildResultsWorkbook(results: AdminResultRow[]): XLSX.WorkBook {
-  const sheetRows = results.map((row, index) => ({
-    No: index + 1,
-    'Nomor Peserta': row.exam_number,
-    'Nama Lengkap': row.full_name,
-    'Kelas / Rombel': row.class_name,
-    'Paket Ujian': row.exam_title,
-    'Mata Pelajaran': row.subject_name,
-    Benar: row.total_correct,
-    Salah: row.total_wrong,
-    Kosong: row.total_empty,
-    'Skor Akhir': row.final_score,
-    KKM: row.kkm,
-    'Status Kelulusan': row.passing_status,
-    'Pelanggaran Tab': row.violations_count,
-    'Status Sesi':
-      row.session_status === 'flagged_cheating'
-        ? 'Dicurigai Curang (Pelanggaran Batas)'
-        : 'Selesai Normal',
-    'Waktu Selesai': new Date(row.completed_at).toLocaleString('id-ID'),
-  }));
+  const sheetRows = results.map((row, index) => {
+    const dateKey = getWibDateKey(row.completed_at);
+    return {
+      No: index + 1,
+      'Tanggal (WIB)': dateKey === 'unknown' ? '-' : dateKey,
+      'Nomor Peserta': row.exam_number,
+      'Nama Lengkap': row.full_name,
+      'Kelas / Rombel': row.class_name,
+      'Paket Ujian': row.exam_title,
+      'Mata Pelajaran': row.subject_name,
+      Benar: row.total_correct,
+      Salah: row.total_wrong,
+      Kosong: row.total_empty,
+      'Skor Akhir': Number(row.final_score.toFixed(2)),
+      KKM: row.kkm,
+      'Status Kelulusan': row.passing_status,
+      'Pelanggaran Tab': row.violations_count,
+      'Status Sesi':
+        row.session_status === 'flagged_cheating'
+          ? 'Dicurigai Curang (Pelanggaran Batas)'
+          : 'Selesai Normal',
+      'Waktu Selesai (WIB)': formatWibDateTime(row.completed_at),
+    };
+  });
 
   const worksheet = XLSX.utils.json_to_sheet(sheetRows);
   worksheet['!cols'] = [
     { wch: 5 },
+    { wch: 13 },
     { wch: 16 },
     { wch: 28 },
     { wch: 14 },
@@ -115,11 +331,78 @@ export function buildResultsWorkbook(results: AdminResultRow[]): XLSX.WorkBook {
     { wch: 16 },
     { wch: 15 },
     { wch: 32 },
+    { wch: 24 },
+  ];
+
+  const dailySummaries = buildDateRecapSummaries(results);
+  const dailySheetRows = dailySummaries.map((d, idx) => ({
+    No: idx + 1,
+    'Tanggal (WIB)': d.dateKey === 'unknown' ? '-' : d.dateKey,
+    'Hari / Tanggal': d.dateLabel,
+    'Jml Paket Ujian': d.examCount,
+    'Mata Pelajaran': d.subjects.join(', '),
+    'Jml Peserta': d.totalParticipants,
+    'Tuntas KKM': d.passedCount,
+    'Belum Tuntas': d.failedCount,
+    '% Tuntas': Number(d.passRate.toFixed(1)),
+    'Rata-Rata': Number(d.avgScore.toFixed(2)),
+    'Nilai Tertinggi': Number(d.highestScore.toFixed(2)),
+    'Nilai Terendah': Number(d.lowestScore.toFixed(2)),
+    'Terindikasi Curang': d.flaggedCount,
+  }));
+  const dailySheet = XLSX.utils.json_to_sheet(dailySheetRows);
+  dailySheet['!cols'] = [
+    { wch: 5 },
+    { wch: 13 },
+    { wch: 28 },
+    { wch: 15 },
+    { wch: 44 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 13 },
+    { wch: 10 },
+    { wch: 11 },
+    { wch: 15 },
+    { wch: 14 },
+    { wch: 18 },
+  ];
+
+  const dailySubjectRows = buildDateSubjectBreakdown(results).map((item, idx) => ({
+    No: idx + 1,
+    'Tanggal (WIB)': item.dateKey === 'unknown' ? '-' : item.dateKey,
+    'Hari / Tanggal': item.dateLabel,
+    'Mata Pelajaran': item.subjectName,
+    'Paket Ujian': item.examTitle,
+    KKM: item.kkm,
+    'Jml Peserta': item.totalParticipants,
+    'Tuntas KKM': item.passedCount,
+    'Belum Tuntas': item.failedCount,
+    '% Tuntas': Number(item.passRate.toFixed(1)),
+    'Rata-Rata': Number(item.avgScore.toFixed(2)),
+    Tertinggi: Number(item.highestScore.toFixed(2)),
+    Terendah: Number(item.lowestScore.toFixed(2)),
+  }));
+  const dailySubjectSheet = XLSX.utils.json_to_sheet(dailySubjectRows);
+  dailySubjectSheet['!cols'] = [
+    { wch: 5 },
+    { wch: 13 },
+    { wch: 26 },
     { wch: 22 },
+    { wch: 30 },
+    { wch: 7 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 13 },
+    { wch: 10 },
+    { wch: 11 },
+    { wch: 11 },
+    { wch: 11 },
   ];
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Rekap Nilai');
+  XLSX.utils.book_append_sheet(workbook, dailySheet, 'Rekap Per Tanggal');
+  XLSX.utils.book_append_sheet(workbook, dailySubjectSheet, 'Rincian Mapel Harian');
   return workbook;
 }
 
@@ -164,7 +447,91 @@ export function downloadParticipantTemplateExcel() {
 export function exportResultsToPdf(
   results: AdminResultRow[],
   institution: InstitutionSettings | null,
-  examLabel = 'Semua Paket Ujian'
+  examLabel = 'Semua Paket Ujian',
+  dateLabel?: string
+) {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const schoolName = institution?.school_name || 'SATUAN PENDIDIKAN';
+  const eventName = institution?.exam_event_name || 'Asesmen Berbasis Komputer';
+  const academicYear = institution?.academic_year || '2026/2027';
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.text(schoolName.toUpperCase(), 148.5, 15, { align: 'center' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+  doc.text(`${eventName} · Tahun Pelajaran ${academicYear}`, 148.5, 21, { align: 'center' });
+
+  doc.setDrawColor(30, 41, 59);
+  doc.setLineWidth(0.6);
+  doc.line(14, 25, 283, 25);
+
+  const scopeSuffix = dateLabel ? `${examLabel} · ${dateLabel}` : examLabel;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.text(`LAPORAN REKAPITULASI NILAI PESERTA — ${scopeSuffix}`, 14, 32);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(`Dicetak pada: ${new Date().toLocaleString('id-ID')}`, 283, 32, { align: 'right' });
+
+  autoTable(doc, {
+    startY: 36,
+    head: [
+      [
+        'No',
+        'Tanggal',
+        'No. Peserta',
+        'Nama Lengkap',
+        'Kelas',
+        'Mata Pelajaran',
+        'B',
+        'S',
+        'K',
+        'Nilai',
+        'Status',
+        'Pelanggaran',
+      ],
+    ],
+    body: results.map((r, idx) => [
+      idx + 1,
+      formatWibDateShort(getWibDateKey(r.completed_at)),
+      r.exam_number,
+      r.full_name,
+      r.class_name,
+      r.subject_name,
+      r.total_correct,
+      r.total_wrong,
+      r.total_empty,
+      r.final_score.toFixed(2),
+      r.passing_status,
+      r.session_status === 'flagged_cheating'
+        ? `Curang (${r.violations_count}x)`
+        : `${r.violations_count}x`,
+    ]),
+    styles: { fontSize: 8.2, cellPadding: 2.3 },
+    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    columnStyles: {
+      0: { halign: 'center', cellWidth: 9 },
+      1: { halign: 'center', cellWidth: 22 },
+      6: { halign: 'center', cellWidth: 9 },
+      7: { halign: 'center', cellWidth: 9 },
+      8: { halign: 'center', cellWidth: 9 },
+      9: { halign: 'right', cellWidth: 15, fontStyle: 'bold' },
+      10: { halign: 'center', cellWidth: 24 },
+      11: { halign: 'center', cellWidth: 23 },
+    },
+  });
+
+  const safeSlug = scopeSuffix.replace(/[^a-zA-Z0-9_-]+/g, '_');
+  doc.save(`Rekap_Nilai_${safeSlug}.pdf`);
+}
+
+export function exportDailyRecapPdf(
+  results: AdminResultRow[],
+  institution: InstitutionSettings | null,
+  scopeLabel = 'Semua Paket Ujian'
 ) {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const schoolName = institution?.school_name || 'SATUAN PENDIDIKAN';
@@ -185,58 +552,116 @@ export function exportResultsToPdf(
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
-  doc.text(`LAPORAN REKAPITULASI NILAI PESERTA — ${examLabel}`, 14, 32);
+  doc.text(`REKAPITULASI NILAI HARIAN (PER TANGGAL WIB) — ${scopeLabel}`, 14, 32);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.text(`Dicetak pada: ${new Date().toLocaleString('id-ID')}`, 283, 32, { align: 'right' });
 
+  const dailySummaries = buildDateRecapSummaries(results);
+  const dailyBreakdown = buildDateSubjectBreakdown(results);
+
   autoTable(doc, {
-    startY: 36,
+    startY: 37,
     head: [
       [
         'No',
-        'No. Peserta',
-        'Nama Lengkap',
-        'Kelas',
-        'Mata Pelajaran',
-        'B',
-        'S',
-        'K',
-        'Nilai',
-        'Status',
-        'Pelanggaran',
+        'Hari / Tanggal (WIB)',
+        'Jml Mapel',
+        'Daftar Mata Pelajaran',
+        'Peserta',
+        'Tuntas',
+        'Belum',
+        '% Tuntas',
+        'Rata-Rata',
+        'Tertinggi',
+        'Terendah',
       ],
     ],
-    body: results.map((r, idx) => [
+    body: dailySummaries.map((d, idx) => [
       idx + 1,
-      r.exam_number,
-      r.full_name,
-      r.class_name,
-      r.subject_name,
-      r.total_correct,
-      r.total_wrong,
-      r.total_empty,
-      r.final_score.toFixed(2),
-      r.passing_status,
-      r.session_status === 'flagged_cheating'
-        ? `Curang (${r.violations_count}x)`
-        : `${r.violations_count}x`,
+      d.dateLabel,
+      d.examCount,
+      d.subjects.join(', '),
+      d.totalParticipants,
+      d.passedCount,
+      d.failedCount,
+      `${d.passRate.toFixed(1)}%`,
+      d.avgScore.toFixed(2),
+      d.highestScore.toFixed(2),
+      d.lowestScore.toFixed(2),
     ]),
-    styles: { fontSize: 8.5, cellPadding: 2.5 },
+    styles: { fontSize: 8.2, cellPadding: 2.3 },
     headStyles: { fillColor: [15, 23, 42], textColor: 255, fontStyle: 'bold' },
     alternateRowStyles: { fillColor: [248, 250, 252] },
     columnStyles: {
-      0: { halign: 'center', cellWidth: 10 },
-      5: { halign: 'center', cellWidth: 10 },
-      6: { halign: 'center', cellWidth: 10 },
-      7: { halign: 'center', cellWidth: 10 },
-      8: { halign: 'right', cellWidth: 16, fontStyle: 'bold' },
-      9: { halign: 'center', cellWidth: 26 },
-      10: { halign: 'center', cellWidth: 26 },
+      0: { halign: 'center', cellWidth: 9 },
+      1: { cellWidth: 46, fontStyle: 'bold' },
+      2: { halign: 'center', cellWidth: 18 },
+      4: { halign: 'center', cellWidth: 16 },
+      5: { halign: 'center', cellWidth: 16 },
+      6: { halign: 'center', cellWidth: 15 },
+      7: { halign: 'right', cellWidth: 18 },
+      8: { halign: 'right', cellWidth: 19, fontStyle: 'bold' },
+      9: { halign: 'right', cellWidth: 18 },
+      10: { halign: 'right', cellWidth: 18 },
     },
   });
 
-  doc.save(`Rekap_Nilai_${examLabel.replace(/\s+/g, '_')}.pdf`);
+  const afterSummaryY = ((doc as any).lastAutoTable?.finalY || 90) + 8;
+  const startBreakdownY = afterSummaryY > 175 ? (doc.addPage(), 16) : afterSummaryY;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.text('RINCIAN NILAI PER MATA PELAJARAN & TANGGAL (WIB)', 14, startBreakdownY);
+
+  autoTable(doc, {
+    startY: startBreakdownY + 4,
+    head: [
+      [
+        'No',
+        'Tanggal (WIB)',
+        'Mata Pelajaran',
+        'Paket Ujian',
+        'KKM',
+        'Peserta',
+        'Tuntas',
+        '% Tuntas',
+        'Rata-Rata',
+        'Min',
+        'Max',
+      ],
+    ],
+    body: dailyBreakdown.map((item, idx) => [
+      idx + 1,
+      formatWibDateShort(item.dateKey),
+      item.subjectName,
+      item.examTitle,
+      item.kkm,
+      item.totalParticipants,
+      item.passedCount,
+      `${item.passRate.toFixed(1)}%`,
+      item.avgScore.toFixed(2),
+      item.lowestScore.toFixed(2),
+      item.highestScore.toFixed(2),
+    ]),
+    styles: { fontSize: 8, cellPadding: 2.1 },
+    headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+    columnStyles: {
+      0: { halign: 'center', cellWidth: 9 },
+      1: { halign: 'center', cellWidth: 24 },
+      4: { halign: 'center', cellWidth: 13 },
+      5: { halign: 'center', cellWidth: 16 },
+      6: { halign: 'center', cellWidth: 16 },
+      7: { halign: 'right', cellWidth: 18 },
+      8: { halign: 'right', cellWidth: 19, fontStyle: 'bold' },
+      9: { halign: 'right', cellWidth: 15 },
+      10: { halign: 'right', cellWidth: 15 },
+    },
+  });
+
+  const safeSlug = scopeLabel.replace(/[^a-zA-Z0-9_-]+/g, '_');
+  doc.save(`Rekap_Nilai_Per_Tanggal_${safeSlug}.pdf`);
 }
 
 export async function exportParticipantCardsPdf(
@@ -595,7 +1020,11 @@ export function buildCombinedResultsAndRecapWorkbook(
   return workbook;
 }
 
-export function exportAnswerRecapToExcel(recap: AnswerRecapResponse, classLabel = 'Semua_Kelas') {
+export function exportAnswerRecapToExcel(
+  recap: AnswerRecapResponse,
+  classLabel = 'Semua_Kelas',
+  dateLabel?: string
+) {
   const { wsMatrix, wsScore, wsItem } = buildAnswerRecapSheets(recap);
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, wsMatrix, 'Jawaban & Status');
@@ -604,6 +1033,8 @@ export function exportAnswerRecapToExcel(recap: AnswerRecapResponse, classLabel 
 
   const safeSubject = recap.exam.subject_name.replace(/[^a-zA-Z0-9_-]+/g, '_');
   const safeClass = classLabel.replace(/[^a-zA-Z0-9_-]+/g, '_');
-  XLSX.writeFile(workbook, `Rekap_Jawaban_${safeSubject}_${safeClass}.xlsx`);
+  const safeDate = dateLabel ? `_${dateLabel.replace(/[^a-zA-Z0-9_-]+/g, '_')}` : '';
+  XLSX.writeFile(workbook, `Rekap_Jawaban_${safeSubject}_${safeClass}${safeDate}.xlsx`);
 }
+
 

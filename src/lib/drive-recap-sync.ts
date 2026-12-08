@@ -15,7 +15,8 @@ export const CBT_DRIVE_BACKUP_FOLDER = 'CBT Sekolah - Backup & Arsip';
 export function buildResultsFingerprint(
   results: AdminResultRow[],
   examId: string,
-  className = 'ALL'
+  className = 'ALL',
+  date = 'ALL'
 ): string {
   const latest = results.reduce((max, r) => (r.completed_at > max ? r.completed_at : max), '');
   const sum = results.reduce((acc, r) => acc + Number(r.final_score || 0), 0).toFixed(2);
@@ -23,12 +24,13 @@ export function buildResultsFingerprint(
     .map((r) => r.result_id)
     .sort((a, b) => a - b)
     .join(',');
-  return `${examId}|${className}|${results.length}|${latest}|${sum}|${ids}`;
+  return `${examId}|${className}|${date}|${results.length}|${latest}|${sum}|${ids}`;
 }
 
 export async function fetchResultsAndRecaps(params: {
   examId: string;
   className?: string;
+  date?: string;
 }): Promise<{
   results: AdminResultRow[];
   recaps: AnswerRecapResponse[];
@@ -40,6 +42,9 @@ export async function fetchResultsAndRecaps(params: {
   }
   if (params.className && params.className !== 'ALL') {
     query.set('class_name', params.className);
+  }
+  if (params.date && params.date !== 'ALL') {
+    query.set('date', params.date);
   }
 
   const resData = await apiFetch<{ results: AdminResultRow[] }>(
@@ -56,6 +61,9 @@ export async function fetchResultsAndRecaps(params: {
     if (params.className && params.className !== 'ALL') {
       recapParams.set('class_name', params.className);
     }
+    if (params.date && params.date !== 'ALL') {
+      recapParams.set('date', params.date);
+    }
     const recap = await apiFetch<AnswerRecapResponse>(
       `/api/admin/results/answer-recap?${recapParams.toString()}`,
       { admin: true }
@@ -68,7 +76,12 @@ export async function fetchResultsAndRecaps(params: {
   return {
     results,
     recaps,
-    fingerprint: buildResultsFingerprint(results, params.examId, params.className || 'ALL'),
+    fingerprint: buildResultsFingerprint(
+      results,
+      params.examId,
+      params.className || 'ALL',
+      params.date || 'ALL'
+    ),
   };
 }
 
@@ -76,6 +89,7 @@ export async function uploadResultsAndAnswersToDrive(params: {
   accessToken: string;
   examId: string;
   className?: string;
+  date?: string;
   examLabel?: string;
   mode?: 'manual' | 'auto';
 }): Promise<{
@@ -88,6 +102,7 @@ export async function uploadResultsAndAnswersToDrive(params: {
   const { results, recaps, fingerprint } = await fetchResultsAndRecaps({
     examId: params.examId,
     className: params.className,
+    date: params.date,
   });
 
   if (results.length === 0) {

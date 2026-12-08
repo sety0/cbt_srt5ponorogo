@@ -210,3 +210,36 @@ export interface AnswerRecapResponse {
   rows: AnswerRecapRow[];
 }
 
+export interface DateRecapSummary {
+  dateKey: string;
+  dateLabel: string;
+  dateShort: string;
+  totalParticipants: number;
+  examCount: number;
+  subjects: string[];
+  passedCount: number;
+  failedCount: number;
+  passRate: number;
+  avgScore: number;
+  highestScore: number;
+  lowestScore: number;
+  flaggedCount: number;
+}
+
+export interface DateSubjectRecapRow {
+  dateKey: string;
+  dateLabel: string;
+  examId: number;
+  examTitle: string;
+  subjectName: string;
+  kkm: number;
+  totalParticipants: number;
+  passedCount: number;
+  failedCount: number;
+  passRate: number;
+  avgScore: number;
+  highestScore: number;
+  lowestScore: number;
+}
+
+

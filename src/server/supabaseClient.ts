@@ -1225,7 +1225,7 @@ export async function pullMasterDataFromSupabase(options?: { replaceLocalIfHasDa
   const fetchTable = async (name: string) => {
     const allRows: any[] = [];
     const seenIds = new Set<number>();
-    const pageSize = 500;
+    const pageSize = 1000;
     let lastId: number | null = null;
     let expectedTotal: number | null = null;
 
@@ -1591,6 +1591,7 @@ export async function pullMasterDataFromSupabase(options?: { replaceLocalIfHasDa
 
   const now = new Date().toISOString();
   lastAutoSyncAt = now;
+  runtimeAnswersSyncedAt = now;
   db.prepare(
     `UPDATE supabase_config SET last_tested_at = ?, last_status = 'connected', last_message = ? WHERE id = 1`
   ).run(
@@ -1617,34 +1618,49 @@ export async function pullMasterDataFromSupabase(options?: { replaceLocalIfHasDa
   };
 }
 
-export async function hydrateFromSupabaseOnStartup(): Promise<void> {
-  const cfg = getEffectiveSupabaseConfig();
-  if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
-    return;
-  }
+let startupHydrationPromise: Promise<void> | null = null;
 
-  try {
-    const res = await pullMasterDataFromSupabase({ replaceLocalIfHasData: true });
-    startupHydrated = true;
-    resetSupabaseAutoSyncBackoff();
-    if (res.supabase_has_data) {
-      console.log(
-        `[Supabase Startup Sync] Berhasil memulihkan ${res.pulled.exams} ujian, ${res.pulled.participants} peserta, ${res.pulled.questions} soal, ${res.pulled.exam_results} hasil.`
-      );
-    } else {
-      console.log('[Supabase Startup Sync] Terhubung ke Supabase (tabel cloud masih kosong).');
+export function hydrateFromSupabaseOnStartup(): Promise<void> {
+  if (startupHydrationPromise) return startupHydrationPromise;
+  startupHydrationPromise = (async () => {
+    const cfg = getEffectiveSupabaseConfig();
+    if (!cfg.is_enabled || !isValidSupabaseUrl(cfg.supabase_url) || !cfg.supabase_service_key) {
+      return;
     }
-  } catch (err: any) {
-    const message = formatSupabaseError(err);
-    db.prepare(
-      `UPDATE supabase_config SET last_tested_at = ?, last_status = 'error', last_message = ? WHERE id = 1`
-    ).run(new Date().toISOString(), message);
-    console.log('[Supabase Startup Sync] Menggunakan database lokal SQLite:', message);
-  }
+
+    try {
+      const res = await pullMasterDataFromSupabase({ replaceLocalIfHasData: true });
+      startupHydrated = true;
+      resetSupabaseAutoSyncBackoff();
+      if (res.supabase_has_data) {
+        console.log(
+          `[Supabase Startup Sync] Berhasil memulihkan ${res.pulled.exams} ujian, ${res.pulled.participants} peserta, ${res.pulled.questions} soal, ${res.pulled.exam_results} hasil.`
+        );
+      } else {
+        console.log('[Supabase Startup Sync] Terhubung ke Supabase (tabel cloud masih kosong).');
+      }
+    } catch (err: any) {
+      const message = formatSupabaseError(err);
+      db.prepare(
+        `UPDATE supabase_config SET last_tested_at = ?, last_status = 'error', last_message = ? WHERE id = 1`
+      ).run(new Date().toISOString(), message);
+      console.log('[Supabase Startup Sync] Menggunakan database lokal SQLite:', message);
+    }
+  })();
+  return startupHydrationPromise;
+}
+
+export async function waitForStartupHydrationIfRunning(maxWaitMs = 15000): Promise<void> {
+  if (startupHydrated || !startupHydrationPromise) return;
+  await Promise.race([
+    startupHydrationPromise,
+    new Promise<void>((resolve) => setTimeout(resolve, maxWaitMs)),
+  ]);
 }
 
 const recentlyResetSessionKeys = new Map<string, number>();
 let runtimePullLastAt = 0;
+let runtimeAnswersSyncedAt: string | null = null;
 let runtimePullInFlight: Promise<{ changed: boolean; changedExamIds: number[] }> | null = null;
 
 export function markSessionRecentlyReset(examId: number, participantId: number): void {
@@ -1734,14 +1750,14 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
         Authorization: `Bearer ${cfg.supabase_service_key}`,
       };
 
-      const fetchAllPaged = async (table: string) => {
+      const fetchAllPaged = async (table: string, extraFilter = '') => {
         const out: any[] = [];
         const pageSize = 1000;
         let lastId: number | null = null;
         while (true) {
-          const filter = lastId !== null ? `&id=gt.${lastId}` : '';
-          const url = `${cfg.supabase_url}/rest/v1/${table}?select=*${filter}&order=id.asc&limit=${pageSize}`;
-          const res = await fetchWithTimeout(url, { headers }, 8000);
+          const idFilter = lastId !== null ? `&id=gt.${lastId}` : '';
+          const url = `${cfg.supabase_url}/rest/v1/${table}?select=*${extraFilter}${idFilter}&order=id.asc&limit=${pageSize}`;
+          const res = await fetchWithTimeout(url, { headers }, 20000);
           if (!res.ok) {
             throw new Error(`HTTP ${res.status} on ${table}`);
           }
@@ -1759,9 +1775,17 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
         return out;
       };
 
+      const pullStartedIso = new Date().toISOString();
+      const answersDeltaFilter =
+        runtimeAnswersSyncedAt !== null
+          ? `&updated_at=gte.${encodeURIComponent(
+              new Date(Math.max(0, Date.parse(runtimeAnswersSyncedAt) - 120_000)).toISOString()
+            )}`
+          : '';
+
       const [remoteSessions, remoteAnswers, remoteResults] = await Promise.all([
         fetchAllPaged('exam_sessions'),
-        fetchAllPaged('student_answers'),
+        fetchAllPaged('student_answers', answersDeltaFilter),
         fetchAllPaged('exam_results'),
       ]);
 
@@ -1776,6 +1800,42 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
       const localParticipantIds = new Set(
         (db.prepare('SELECT id FROM participants').all() as Array<{ id: number }>).map((r) => r.id)
       );
+
+      if (runtimeAnswersSyncedAt !== null) {
+        const existingLocalPairs = new Set(
+          (
+            db.prepare('SELECT exam_id, participant_id FROM exam_sessions').all() as Array<{
+              exam_id: number;
+              participant_id: number;
+            }>
+          ).map((r) => `${r.exam_id}:${r.participant_id}`)
+        );
+        const newRemoteSids = remoteSessions
+          .filter(
+            (rs) =>
+              localExamIds.has(Number(rs.exam_id)) &&
+              localParticipantIds.has(Number(rs.participant_id)) &&
+              !existingLocalPairs.has(`${Number(rs.exam_id)}:${Number(rs.participant_id)}`)
+          )
+          .map((rs) => Number(rs.id))
+          .filter((id) => Number.isInteger(id) && id > 0);
+        if (newRemoteSids.length > 0) {
+          const seenAnsIds = new Set(remoteAnswers.map((a) => Number(a.id)));
+          for (let i = 0; i < newRemoteSids.length; i += 60) {
+            const chunk = newRemoteSids.slice(i, i + 60);
+            const extraAns = await fetchAllPaged(
+              'student_answers',
+              `&session_id=in.(${chunk.join(',')})`
+            );
+            for (const a of extraAns) {
+              if (!seenAnsIds.has(Number(a.id))) {
+                seenAnsIds.add(Number(a.id));
+                remoteAnswers.push(a);
+              }
+            }
+          }
+        }
+      }
 
       const needExams = remoteSessions.some((s) => !localExamIds.has(Number(s.exam_id)));
       const needParticipants = remoteSessions.some(
@@ -2139,6 +2199,7 @@ export async function pullRuntimeUpdatesFromSupabase(options?: {
       for (const sid of unpushedIds) {
         triggerAutoPushToSupabase({ scope: 'runtime', sessionId: sid });
       }
+      runtimeAnswersSyncedAt = pullStartedIso;
       runtimePullLastAt = Date.now();
       return {
         changed: changedExamIds.size > 0,

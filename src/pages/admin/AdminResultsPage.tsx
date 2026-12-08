@@ -1,4 +1,16 @@
-import { AlertTriangle, CloudUpload, Download, Eye, FileSpreadsheet, FileText, Loader2, RefreshCw, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Calendar,
+  CloudUpload,
+  Download,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  RefreshCw,
+  Users,
+  X,
+} from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { GoogleSignInButton } from '../../components/admin/GoogleSignInButton';
 import { apiFetch } from '../../lib/api';
@@ -7,9 +19,16 @@ import {
   uploadResultsAndAnswersToDrive,
 } from '../../lib/drive-recap-sync';
 import {
+  buildDateRecapSummaries,
+  buildDateSubjectBreakdown,
   exportAnswerRecapToExcel,
+  exportDailyRecapPdf,
   exportResultsToExcel,
   exportResultsToPdf,
+  formatWibDateCompact,
+  formatWibDateShort,
+  formatWibDateTime,
+  getWibDateKey,
 } from '../../lib/export-utils';
 import {
   DriveAuthExpiredError,
@@ -32,6 +51,8 @@ export const AdminResultsPage: React.FC = () => {
   const [results, setResults] = useState<AdminResultRow[]>([]);
   const [selectedExamId, setSelectedExamId] = useState<string>('ALL');
   const [selectedClass, setSelectedClass] = useState<string>('ALL');
+  const [selectedDate, setSelectedDate] = useState<string>('ALL');
+  const [viewMode, setViewMode] = useState<'daily' | 'table'>('daily');
   const [loading, setLoading] = useState(true);
   const [exportingAnswers, setExportingAnswers] = useState(false);
   const [recalculating, setRecalculating] = useState(false);
@@ -66,6 +87,11 @@ export const AdminResultsPage: React.FC = () => {
       );
       setResults(res.results);
       setMissingNoAnswersCount(Number(res.missing_results_no_answers_count || 0));
+      setSelectedDate((prev) => {
+        if (prev === 'ALL') return prev;
+        const stillExists = res.results.some((r) => getWibDateKey(r.completed_at) === prev);
+        return stillExists ? prev : 'ALL';
+      });
     } finally {
       setLoading(false);
     }
@@ -99,32 +125,75 @@ export const AdminResultsPage: React.FC = () => {
     return ['ALL', ...Array.from(s).sort()];
   }, [results]);
 
+  const dateOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of results) {
+      const key = getWibDateKey(r.completed_at);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) => {
+        if (a === 'unknown') return 1;
+        if (b === 'unknown') return -1;
+        return b.localeCompare(a);
+      })
+      .map(([dateKey, count]) => ({
+        dateKey,
+        label: `${formatWibDateCompact(dateKey)} (${count} nilai)`,
+      }));
+  }, [results]);
+
+  const filteredResults = useMemo(() => {
+    if (selectedDate === 'ALL') return results;
+    return results.filter((r) => getWibDateKey(r.completed_at) === selectedDate);
+  }, [results, selectedDate]);
+
+  const dailySummaries = useMemo(
+    () => buildDateRecapSummaries(filteredResults),
+    [filteredResults]
+  );
+
+  const dailySubjectRows = useMemo(
+    () => buildDateSubjectBreakdown(filteredResults),
+    [filteredResults]
+  );
+
   const stats = useMemo(() => {
-    if (results.length === 0) {
+    if (filteredResults.length === 0) {
       return { avg: 0, passed: 0, passRate: 0, highest: 0 };
     }
-    const sum = results.reduce((acc, r) => acc + r.final_score, 0);
-    const passed = results.filter((r) => r.passing_status === 'LULUS').length;
-    const highest = Math.max(...results.map((r) => r.final_score));
+    const sum = filteredResults.reduce((acc, r) => acc + r.final_score, 0);
+    const passed = filteredResults.filter((r) => r.passing_status === 'LULUS').length;
+    const highest = Math.max(...filteredResults.map((r) => r.final_score));
     return {
-      avg: sum / results.length,
+      avg: sum / filteredResults.length,
       passed,
-      passRate: (passed / results.length) * 100,
+      passRate: (passed / filteredResults.length) * 100,
       highest,
     };
-  }, [results]);
+  }, [filteredResults]);
 
   const activeExamLabel =
     selectedExamId === 'ALL'
       ? 'Semua Paket Ujian'
       : exams.find((e) => String(e.id) === selectedExamId)?.title || 'Paket Ujian';
 
+  const activeDateLabel =
+    selectedDate === 'ALL' ? undefined : formatWibDateShort(selectedDate);
+
+  const activeScopeLabel = useMemo(() => {
+    const parts = [activeExamLabel];
+    if (selectedClass !== 'ALL') parts.push(selectedClass);
+    if (selectedDate !== 'ALL') parts.push(selectedDate);
+    return parts.join(' · ');
+  }, [activeExamLabel, selectedClass, selectedDate]);
+
   const handleExportAnswerMatrix = async () => {
     setNotice(null);
     let targetExamId = selectedExamId !== 'ALL' ? Number(selectedExamId) : 0;
 
     if (!targetExamId) {
-      const uniqueExamIds = Array.from(new Set(results.map((r) => r.exam_id)));
+      const uniqueExamIds = Array.from(new Set(filteredResults.map((r) => r.exam_id)));
       if (uniqueExamIds.length === 1) {
         targetExamId = uniqueExamIds[0];
       } else {
@@ -142,6 +211,9 @@ export const AdminResultsPage: React.FC = () => {
       if (selectedClass !== 'ALL') {
         params.set('class_name', selectedClass);
       }
+      if (selectedDate !== 'ALL') {
+        params.set('date', selectedDate);
+      }
       const recap = await apiFetch<AnswerRecapResponse>(
         `/api/admin/results/answer-recap?${params.toString()}`,
         { admin: true }
@@ -149,13 +221,14 @@ export const AdminResultsPage: React.FC = () => {
       if (recap.rows.length === 0) {
         setNotice({
           type: 'warning',
-          text: 'Belum ada data jawaban peserta untuk filter ujian dan kelas ini.',
+          text: 'Belum ada data jawaban peserta untuk filter ujian, kelas, dan tanggal ini.',
         });
         return;
       }
       exportAnswerRecapToExcel(
         recap,
-        selectedClass === 'ALL' ? 'Semua_Kelas' : selectedClass
+        selectedClass === 'ALL' ? 'Semua_Kelas' : selectedClass,
+        selectedDate === 'ALL' ? undefined : selectedDate
       );
     } catch (err: any) {
       setNotice({
@@ -262,14 +335,15 @@ export const AdminResultsPage: React.FC = () => {
     setDriveModalError(null);
     setDriveUploading(true);
     try {
-      const scopeLabel =
-        selectedClass === 'ALL'
-          ? activeExamLabel
-          : `${activeExamLabel}_${selectedClass}`;
+      const scopeParts = [activeExamLabel];
+      if (selectedClass !== 'ALL') scopeParts.push(selectedClass);
+      if (selectedDate !== 'ALL') scopeParts.push(selectedDate);
+      const scopeLabel = scopeParts.join('_');
       const res = await uploadResultsAndAnswersToDrive({
         accessToken: driveToken,
         examId: selectedExamId,
         className: selectedClass,
+        date: selectedDate,
         examLabel: scopeLabel,
         mode: 'manual',
       });
@@ -313,7 +387,7 @@ export const AdminResultsPage: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={results.length === 0 || exportingAnswers}
+            disabled={filteredResults.length === 0 || exportingAnswers}
             onClick={() => void handleExportAnswerMatrix()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 px-4 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-40 whitespace-nowrap"
           >
@@ -322,13 +396,16 @@ export const AdminResultsPage: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={results.length === 0}
-            onClick={() =>
+            disabled={filteredResults.length === 0}
+            onClick={() => {
+              const dateTag = selectedDate !== 'ALL' ? `_${selectedDate}` : '';
+              const classTag =
+                selectedClass !== 'ALL' ? `_${selectedClass.replace(/\s+/g, '_')}` : '';
               exportResultsToExcel(
-                results,
-                `Rekap_Nilai_${activeExamLabel.replace(/\s+/g, '_')}.xlsx`
-              )
-            }
+                filteredResults,
+                `Rekap_Nilai_${activeExamLabel.replace(/\s+/g, '_')}${classTag}${dateTag}.xlsx`
+              );
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-4 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 disabled:opacity-40 whitespace-nowrap"
           >
             <FileSpreadsheet className="h-4 w-4" />
@@ -336,7 +413,7 @@ export const AdminResultsPage: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={results.length === 0}
+            disabled={filteredResults.length === 0}
             onClick={handleOpenDriveModal}
             className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 px-4 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-40 whitespace-nowrap"
           >
@@ -345,8 +422,15 @@ export const AdminResultsPage: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={results.length === 0}
-            onClick={() => exportResultsToPdf(results, institution, activeExamLabel)}
+            disabled={filteredResults.length === 0}
+            onClick={() =>
+              exportResultsToPdf(
+                filteredResults,
+                institution,
+                activeExamLabel,
+                activeDateLabel
+              )
+            }
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-40 whitespace-nowrap"
           >
             <FileText className="h-4 w-4" />
@@ -380,7 +464,27 @@ export const AdminResultsPage: React.FC = () => {
       )}
 
       {/* Filters */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+        <div>
+          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+            Filter Tanggal Ujian (WIB)
+          </label>
+          <select
+            value={selectedDate}
+            onChange={(e) => {
+              setNotice(null);
+              setSelectedDate(e.target.value);
+            }}
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-medium"
+          >
+            <option value="ALL">Semua Tanggal ({results.length} nilai)</option>
+            {dateOptions.map((opt) => (
+              <option key={opt.dateKey} value={opt.dateKey}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <div>
           <label className="block text-[11px] font-semibold text-slate-500 mb-1">
             Filter Paket Ujian
@@ -430,7 +534,9 @@ export const AdminResultsPage: React.FC = () => {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <p className="text-xs text-slate-500">Jumlah Nilai Masuk</p>
-          <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums">{results.length}</p>
+          <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
+            {filteredResults.length}
+          </p>
         </div>
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <p className="text-xs text-slate-500">Rata-Rata Skor</p>
@@ -471,24 +577,284 @@ export const AdminResultsPage: React.FC = () => {
         </div>
       )}
 
-      {/* Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        {loading ? (
-          <div className="p-8 space-y-3">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="h-10 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
-            ))}
+      {/* View Mode Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-1">
+          <button
+            type="button"
+            onClick={() => setViewMode('daily')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold transition ${
+              viewMode === 'daily'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Calendar className="h-3.5 w-3.5" />
+            Rekap Per Tanggal ({dailySummaries.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('table')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold transition ${
+              viewMode === 'table'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" />
+            Daftar Nilai Peserta ({filteredResults.length})
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedDate !== 'ALL' && (
+            <button
+              type="button"
+              onClick={() => setSelectedDate('ALL')}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <X className="h-3 w-3" />
+              Tampilkan Semua Tanggal
+            </button>
+          )}
+          {viewMode === 'daily' && filteredResults.length > 0 && (
+            <button
+              type="button"
+              onClick={() => exportDailyRecapPdf(filteredResults, institution, activeScopeLabel)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              Cetak PDF Rekap Harian
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Content */}
+      {loading ? (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 space-y-3">
+          {[1, 2, 3].map((i) => (
+            <div key={i} className="h-10 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+          ))}
+        </div>
+      ) : filteredResults.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center text-xs text-slate-500">
+          <Download className="mx-auto h-7 w-7 text-slate-300 mb-2" />
+          Belum ada hasil ujian yang tersimpan untuk filter ini.
+        </div>
+      ) : viewMode === 'daily' ? (
+        <div className="space-y-6">
+          {/* Daily Summary Table */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 px-4 py-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Ringkasan Rekap Nilai Per Tanggal (WIB)
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Klik tanggal atau tombol aksi untuk melihat daftar peserta dan mengunduh rekap
+                  harian spesifik tanggal tersebut.
+                </p>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">Hari / Tanggal (WIB)</th>
+                    <th className="px-4 py-3 font-semibold">Mata Pelajaran Ujian</th>
+                    <th className="px-4 py-3 font-semibold text-right">Peserta</th>
+                    <th className="px-4 py-3 font-semibold text-right">Tuntas KKM</th>
+                    <th className="px-4 py-3 font-semibold text-right">% Tuntas</th>
+                    <th className="px-4 py-3 font-semibold text-right">Rata-Rata</th>
+                    <th className="px-4 py-3 font-semibold text-right">Min – Max</th>
+                    <th className="px-4 py-3 font-semibold text-right">Aksi Harian</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {dailySummaries.map((d) => {
+                    const dayRows = filteredResults.filter(
+                      (r) => getWibDateKey(r.completed_at) === d.dateKey
+                    );
+                    const subjectPreview =
+                      d.subjects.length > 3
+                        ? `${d.subjects.slice(0, 3).join(', ')} (+${d.subjects.length - 3} mapel)`
+                        : d.subjects.join(', ');
+                    return (
+                      <tr
+                        key={d.dateKey}
+                        className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                      >
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            {d.dateLabel}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {d.dateKey === 'unknown' ? '-' : d.dateKey} · {d.examCount} paket
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-slate-700 dark:text-slate-200 max-w-xs">
+                          <span title={d.subjects.join(', ')}>{subjectPreview || '-'}</span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums">
+                          {d.totalParticipants}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums">
+                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {d.passedCount}
+                          </span>
+                          <span className="text-slate-400"> / {d.totalParticipants}</span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                          {d.passRate.toFixed(1)}%
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                          {d.avgScore.toFixed(2)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {d.lowestScore.toFixed(0)} – {d.highestScore.toFixed(0)}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedDate(d.dateKey);
+                                setViewMode('table');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Eye className="h-3 w-3" />
+                              Peserta
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                exportResultsToExcel(
+                                  dayRows,
+                                  `Rekap_Nilai_${d.dateKey}.xlsx`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100"
+                            >
+                              Excel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                exportResultsToPdf(
+                                  dayRows,
+                                  institution,
+                                  activeExamLabel,
+                                  d.dateShort
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-900 dark:bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-white dark:text-slate-900 hover:opacity-90"
+                            >
+                              PDF
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
-        ) : results.length === 0 ? (
-          <div className="p-10 text-center text-xs text-slate-500">
-            <Download className="mx-auto h-7 w-7 text-slate-300 mb-2" />
-            Belum ada hasil ujian yang tersimpan untuk filter ini.
+
+          {/* Per-Date Subject Breakdown */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="border-b border-slate-200 dark:border-slate-800 px-4 py-3">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Rincian Nilai Per Mata Pelajaran &amp; Tanggal ({dailySubjectRows.length} kelompok)
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Rekap statistik setiap mata pelajaran / paket ujian berdasarkan tanggal selesai
+                peserta (WIB).
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">Tanggal (WIB)</th>
+                    <th className="px-4 py-3 font-semibold">Mata Pelajaran</th>
+                    <th className="px-4 py-3 font-semibold">Paket Ujian</th>
+                    <th className="px-4 py-3 font-semibold text-right">KKM</th>
+                    <th className="px-4 py-3 font-semibold text-right">Peserta</th>
+                    <th className="px-4 py-3 font-semibold text-right">Tuntas</th>
+                    <th className="px-4 py-3 font-semibold text-right">% Tuntas</th>
+                    <th className="px-4 py-3 font-semibold text-right">Rata-Rata</th>
+                    <th className="px-4 py-3 font-semibold text-right">Min – Max</th>
+                    <th className="px-4 py-3 font-semibold text-right">Detail</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {dailySubjectRows.map((item) => (
+                    <tr
+                      key={`${item.dateKey}-${item.examId}`}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {formatWibDateShort(item.dateKey)}
+                      </td>
+                      <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">
+                        {item.subjectName}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300">
+                        {item.examTitle}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        {item.kkm}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums">
+                        {item.totalParticipants}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {item.passedCount}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums">
+                        {item.passRate.toFixed(1)}%
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums">
+                        {item.avgScore.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-500">
+                        {item.lowestScore.toFixed(0)} – {item.highestScore.toFixed(0)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextExamId = String(item.examId);
+                            setSelectedDate(item.dateKey);
+                            setSelectedExamId(nextExamId);
+                            setViewMode('table');
+                            if (selectedExamId !== nextExamId) {
+                              void loadResults(nextExamId, selectedClass);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Eye className="h-3 w-3" />
+                          Lihat
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
-        ) : (
+        </div>
+      ) : (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300">
                 <tr>
+                  <th className="px-4 py-3 font-semibold">Tanggal (WIB)</th>
                   <th className="px-4 py-3 font-semibold">No. Peserta</th>
                   <th className="px-4 py-3 font-semibold">Nama Lengkap</th>
                   <th className="px-4 py-3 font-semibold">Kelas</th>
@@ -503,8 +869,11 @@ export const AdminResultsPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {results.map((r) => (
+                {filteredResults.map((r) => (
                   <tr key={r.result_id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      {formatWibDateTime(r.completed_at)}
+                    </td>
                     <td className="px-4 py-3 font-mono font-semibold">{r.exam_number}</td>
                     <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">
                       {r.full_name}
@@ -555,8 +924,8 @@ export const AdminResultsPage: React.FC = () => {
               </tbody>
             </table>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Per-Student Answer Breakdown Modal */}
       {detailModal && (
@@ -711,6 +1080,12 @@ export const AdminResultsPage: React.FC = () => {
                   </span>
                 </div>
                 <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Filter Tanggal (WIB)</span>
+                  <span className="font-semibold text-slate-900 dark:text-white text-right">
+                    {selectedDate === 'ALL' ? 'Semua Tanggal' : formatWibDateShort(selectedDate)}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
                   <span className="text-slate-500">Filter Paket Ujian</span>
                   <span className="font-semibold text-slate-900 dark:text-white text-right">
                     {activeExamLabel}
@@ -725,7 +1100,7 @@ export const AdminResultsPage: React.FC = () => {
                 <div className="flex justify-between gap-2">
                   <span className="text-slate-500">Jumlah Data</span>
                   <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                    {results.length} peserta
+                    {filteredResults.length} peserta
                   </span>
                 </div>
               </div>
@@ -768,7 +1143,7 @@ export const AdminResultsPage: React.FC = () => {
               {driveToken && (
                 <button
                   type="button"
-                  disabled={driveUploading || results.length === 0}
+                  disabled={driveUploading || filteredResults.length === 0}
                   onClick={() => void handleConfirmUploadToDrive()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                 >
